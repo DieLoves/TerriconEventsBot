@@ -217,7 +217,9 @@ class AdminService:
                     EventClassification, event_id, with_for_update=True
                 )
                 metadata: dict[str, object] = {
-                    "notify_new": False,
+                    # A not yet sent new-event announcement survives the requeue.
+                    "notify_new": classification is not None
+                    and bool(classification.result_metadata.get("notify_new")),
                     "queued_revision": event.revision,
                     "manual_reclassify": True,
                 }

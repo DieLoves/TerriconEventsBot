@@ -127,6 +127,47 @@ async def test_admin_stats_and_manual_reclassification_reset_queue_state(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [({"notify_new": True}, True), ({"notify_new": False}, False), (None, False)],
+)
+async def test_reclassify_keeps_a_pending_new_event_announcement(
+    admin_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    metadata: dict[str, object] | None,
+    expected: bool,
+) -> None:
+    _, session_factory = admin_database
+    async with session_factory() as session:
+        async with session.begin():
+            event = Event(
+                source_id=7_300_200,
+                source_theme=SourceTheme.IT,
+                starts_at=datetime.now(UTC),
+                semantic_hash="a" * 64,
+                revision=1,
+            )
+            session.add(event)
+            await session.flush()
+            event_id = event.id
+            if metadata is not None:
+                session.add(
+                    EventClassification(
+                        event_id=event_id,
+                        status=ClassificationStatus.RETRY_WAIT,
+                        semantic_hash="a" * 64,
+                        result_metadata=metadata,
+                    )
+                )
+
+    await AdminService(session_factory).reclassify(event_id)
+
+    async with session_factory() as session:
+        classification = await session.get(EventClassification, event_id)
+    assert classification is not None
+    assert classification.result_metadata["notify_new"] is expected
+
+
+@pytest.mark.asyncio
 async def test_admin_status_exposes_each_sync_endpoint(
     admin_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
 ) -> None:

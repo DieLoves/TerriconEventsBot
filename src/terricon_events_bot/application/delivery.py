@@ -22,7 +22,13 @@ from terricon_events_bot.domain.enums import (
     Locale,
     NotificationType,
 )
-from terricon_events_bot.domain.event_kinds import KIND_ICONS, event_kind, is_program
+from terricon_events_bot.domain.event_kinds import (
+    KIND_ICONS,
+    PROGRAM_KINDS,
+    event_kind,
+    is_program,
+    source_types,
+)
 from terricon_events_bot.infrastructure.models import (
     Broadcast,
     BroadcastDelivery,
@@ -48,6 +54,8 @@ _TITLE_LIMIT = 500
 # Telegram shows roughly this many characters of an inline button label.
 _BUTTON_TITLE_LIMIT = 40
 _DEFAULT_LEASE = timedelta(minutes=5)
+# How long a change of a known event waits for its reclassification.
+_CLASSIFICATION_WAIT = timedelta(minutes=30)
 _INSERT_BATCH_SIZE = 1000
 
 
@@ -294,6 +302,30 @@ class OutboxService:
         if limit <= 0:
             raise ValueError("Materialization limit must be positive")
         now = self._now()
+        # Filtered in SQL so that waiting changes do not take the batch limit.
+        classification_pending = (
+            select(EventClassification.event_id)
+            .where(
+                EventClassification.event_id == DomainChange.event_id,
+                EventClassification.status.in_(
+                    (ClassificationStatus.PENDING, ClassificationStatus.RETRY_WAIT)
+                ),
+            )
+            .exists()
+        )
+        # Program recipients do not depend on categories, so there is nothing to wait for.
+        program_event = (
+            select(Event.id)
+            .where(
+                Event.id == DomainChange.event_id,
+                Event.event_type.in_(source_types(*PROGRAM_KINDS)),
+            )
+            .exists()
+        )
+        wait_expired = and_(
+            DomainChange.notification_type != NotificationType.NEW_EVENT,
+            DomainChange.created_at <= now - _CLASSIFICATION_WAIT,
+        )
         async with self._session_factory() as session:
             async with session.begin():
                 changes = list(
@@ -302,17 +334,7 @@ class OutboxService:
                             select(DomainChange)
                             .where(
                                 DomainChange.materialized_at.is_(None),
-                                ~select(EventClassification.event_id)
-                                .where(
-                                    EventClassification.event_id == DomainChange.event_id,
-                                    EventClassification.status.in_(
-                                        (
-                                            ClassificationStatus.PENDING,
-                                            ClassificationStatus.RETRY_WAIT,
-                                        )
-                                    ),
-                                )
-                                .exists(),
+                                or_(~classification_pending, program_event, wait_expired),
                             )
                             .order_by(DomainChange.id)
                             .limit(limit)

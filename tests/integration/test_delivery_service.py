@@ -187,6 +187,7 @@ async def add_change(
     old_categories: tuple[CategorySlug, ...] = (),
     new_categories: tuple[CategorySlug, ...] = (),
     change_data: dict[str, object] | None = None,
+    created_at: datetime | None = None,
 ) -> int:
     async with session_factory() as session:
         async with session.begin():
@@ -197,6 +198,7 @@ async def add_change(
                 old_categories=[item.value for item in old_categories],
                 new_categories=[item.value for item in new_categories],
                 change_data=change_data or {},
+                created_at=created_at,
             )
             session.add(change)
             await session.flush()
@@ -291,6 +293,7 @@ async def test_materialization_waits_for_categories_from_pending_classification(
         old_categories=(CategorySlug.AI_DATA,),
         new_categories=(CategorySlug.AI_DATA,),
         change_data={"titles": {"old": "Old", "new": "New"}},
+        created_at=datetime(2030, 1, 1, 7, tzinfo=UTC),
     )
     now = datetime(2030, 1, 1, 7, tzinfo=UTC)
     async with session_factory() as session:
@@ -334,6 +337,206 @@ async def test_materialization_waits_for_categories_from_pending_classification(
     assert completed.changes == 1
     assert completed.deliveries == completed.outboxes == 2
     assert recipient_ids == {old_user, new_user}
+
+
+async def add_unfinished_classification(
+    session_factory: async_sessionmaker[AsyncSession],
+    event_id: int,
+    status: ClassificationStatus = ClassificationStatus.PENDING,
+) -> None:
+    async with session_factory() as session:
+        async with session.begin():
+            session.add(
+                EventClassification(
+                    event_id=event_id,
+                    status=status,
+                    semantic_hash="pending-hash",
+                    result_metadata={},
+                )
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [ClassificationStatus.PENDING, ClassificationStatus.RETRY_WAIT])
+@pytest.mark.parametrize(
+    "notification_type",
+    [NotificationType.IMPORTANT_CHANGE, NotificationType.CANCELLATION],
+)
+async def test_change_waits_for_classification_no_longer_than_30_minutes(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    status: ClassificationStatus,
+    notification_type: NotificationType,
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(
+        session_factory, 4100111, SubscriptionMode.CATEGORIES, (CategorySlug.AI_DATA,)
+    )
+    created_at = datetime(2030, 1, 1, 7, tzinfo=UTC)
+    event_id = await add_event(
+        session_factory, 5100111, "Stuck event", datetime(2030, 1, 5, tzinfo=UTC)
+    )
+    await add_change(
+        session_factory,
+        event_id,
+        2,
+        notification_type,
+        old_categories=(CategorySlug.AI_DATA,),
+        new_categories=(CategorySlug.AI_DATA,),
+        created_at=created_at,
+    )
+    await add_unfinished_classification(session_factory, event_id, status)
+    clock = FrozenClock(created_at + timedelta(minutes=30) - timedelta(seconds=1))
+    service = outbox_service(session_factory, clock)
+
+    early = await service.materialize()
+    clock.advance(timedelta(seconds=1))
+    released = await service.materialize()
+
+    async with session_factory() as session:
+        recipient_ids = list(await session.scalars(select(NotificationDelivery.user_id)))
+    assert early.changes == 0
+    assert released.changes == released.deliveries == released.outboxes == 1
+    assert recipient_ids == [user_id]
+
+
+@pytest.mark.asyncio
+async def test_waiting_changes_do_not_take_the_batch_limit_from_ready_ones(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4100121, SubscriptionMode.ALL)
+    now = datetime(2030, 1, 1, 7, tzinfo=UTC)
+    change_ids = []
+    for source_id, created_at in (
+        (5100121, now),
+        (5100122, now - timedelta(minutes=30)),
+    ):
+        event_id = await add_event(
+            session_factory, source_id, "Queued event", datetime(2030, 1, 5, tzinfo=UTC)
+        )
+        change_ids.append(
+            await add_change(
+                session_factory,
+                event_id,
+                2,
+                NotificationType.IMPORTANT_CHANGE,
+                created_at=created_at,
+            )
+        )
+        await add_unfinished_classification(session_factory, event_id)
+
+    result = await outbox_service(session_factory, FrozenClock(now)).materialize(limit=1)
+
+    async with session_factory() as session:
+        materialized = list(
+            await session.scalars(
+                select(DomainChange.id).where(DomainChange.materialized_at.is_not(None))
+            )
+        )
+    assert result.changes == 1
+    assert materialized == change_ids[1:]
+
+
+@pytest.mark.asyncio
+async def test_program_changes_do_not_wait_for_classification(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4100131, SubscriptionMode.NONE)
+    await SubscriptionService(session_factory).toggle_programs(user_id)
+    now = datetime(2030, 1, 1, 7, tzinfo=UTC)
+    event_id = await add_event(
+        session_factory,
+        5100131,
+        "Accelerator",
+        datetime(2030, 1, 5, tzinfo=UTC),
+        event_type="accelerator",
+    )
+    await add_change(
+        session_factory, event_id, 2, NotificationType.IMPORTANT_CHANGE, created_at=now
+    )
+    await add_unfinished_classification(session_factory, event_id)
+
+    result = await outbox_service(session_factory, FrozenClock(now)).materialize()
+
+    assert result.changes == result.deliveries == result.outboxes == 1
+
+
+@pytest.mark.asyncio
+async def test_new_event_keeps_waiting_for_classification_after_30_minutes(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4100141, SubscriptionMode.ALL)
+    now = datetime(2030, 1, 1, 7, tzinfo=UTC)
+    event_id = await add_event(
+        session_factory, 5100141, "New event", datetime(2030, 1, 5, tzinfo=UTC)
+    )
+    await add_change(
+        session_factory,
+        event_id,
+        1,
+        NotificationType.NEW_EVENT,
+        created_at=now - timedelta(days=1),
+    )
+    await add_unfinished_classification(session_factory, event_id)
+
+    result = await outbox_service(session_factory, FrozenClock(now)).materialize()
+
+    assert result.changes == 0
+
+
+@pytest.mark.asyncio
+async def test_timed_out_change_and_finishing_classification_notify_each_user_once(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    old_user = await add_user(
+        session_factory, 4100151, SubscriptionMode.CATEGORIES, (CategorySlug.AI_DATA,)
+    )
+    new_user = await add_user(
+        session_factory,
+        4100152,
+        SubscriptionMode.CATEGORIES,
+        (CategorySlug.MARKETING_SALES,),
+    )
+    now = datetime(2030, 1, 1, 7, tzinfo=UTC)
+    event_id = await add_event(
+        session_factory, 5100151, "Racing event", datetime(2030, 1, 5, tzinfo=UTC)
+    )
+    change_id = await add_change(
+        session_factory,
+        event_id,
+        2,
+        NotificationType.IMPORTANT_CHANGE,
+        old_categories=(CategorySlug.AI_DATA,),
+        new_categories=(CategorySlug.AI_DATA,),
+        created_at=now - timedelta(minutes=30),
+    )
+    await add_unfinished_classification(session_factory, event_id)
+    service = outbox_service(session_factory, FrozenClock(now))
+
+    # The classification result is being written: its transaction holds the change row.
+    async with session_factory() as session:
+        async with session.begin():
+            classification = await session.get(EventClassification, event_id, with_for_update=True)
+            assert classification is not None
+            classification.status = ClassificationStatus.COMPLETED
+            await session.execute(
+                update(DomainChange)
+                .where(DomainChange.id == change_id)
+                .values(new_categories=[CategorySlug.MARKETING_SALES.value])
+            )
+            during = await asyncio.wait_for(service.materialize(), timeout=5)
+    after = await service.materialize()
+    repeated = await service.materialize()
+
+    async with session_factory() as session:
+        recipient_ids = list(await session.scalars(select(NotificationDelivery.user_id)))
+    assert during.changes == 0
+    assert after.changes == 1
+    assert repeated.changes == repeated.deliveries == 0
+    assert sorted(recipient_ids) == sorted([old_user, new_user])
 
 
 @pytest.mark.asyncio
