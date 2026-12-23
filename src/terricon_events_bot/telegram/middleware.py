@@ -9,7 +9,7 @@ from aiogram.types import CallbackQuery, Message, TelegramObject
 from terricon_events_bot.application.users import TelegramPrincipal, UserService
 from terricon_events_bot.domain.enums import Locale
 from terricon_events_bot.localization import LocalizationCatalog
-from terricon_events_bot.telegram.errors import USER_LOCALE_ATTRIBUTE
+from terricon_events_bot.telegram.errors import USER_LOCALE_ATTRIBUTE, is_addressed_to_bot
 
 
 class UserContextMiddleware(BaseMiddleware):
@@ -50,5 +50,5 @@ class UserContextMiddleware(BaseMiddleware):
         text = self._localizations.get(Locale.RU, "errors.forbidden")
         if isinstance(event, CallbackQuery):
             await event.answer(text=text, show_alert=True)
-        elif isinstance(event, Message):
+        elif isinstance(event, Message) and is_addressed_to_bot(event):
             await event.answer(text)

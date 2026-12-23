@@ -14,10 +14,11 @@ from aiogram.client.session.middlewares.base import (
     NextRequestMiddlewareType,
 )
 from aiogram.dispatcher.event.bases import CancelHandler
+from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.methods import AnswerCallbackQuery, TelegramMethod
 from aiogram.methods.base import Response, TelegramType
-from aiogram.types import ErrorEvent, TelegramObject, Update
+from aiogram.types import ErrorEvent, Message, TelegramObject, Update
 
 from terricon_events_bot.domain.enums import Locale
 from terricon_events_bot.localization import LocalizationCatalog
@@ -45,8 +46,16 @@ class ExpiredCallbackMiddleware(BaseRequestMiddleware):
             if isinstance(method, AnswerCallbackQuery) and any(
                 refusal in description for refusal in _EXPIRED_QUERY_REFUSALS
             ):
+                _LOGGER.debug("Expired button query answer dropped")
                 return True  # type: ignore[return-value]  # the method's own result type
             raise
+
+
+def is_addressed_to_bot(message: Message) -> bool:
+    """Whether a message expects an answer: group chatter and service messages do not."""
+    if message.chat.type == ChatType.PRIVATE:
+        return True
+    return (message.text or message.caption or "").startswith("/")
 
 
 async def _ignore_cancelled(
@@ -75,9 +84,16 @@ def register_error_handling(dispatcher: Dispatcher, localizations: LocalizationC
                 "error_type": type(error).__name__,
                 "update_kind": _update_kind(event.update),
                 "traceback": "".join(traceback.format_tb(error.__traceback__)),
+                "cause_types": [type(cause).__name__ for cause in _causes(error)],
+                "sqlstate": _sqlstate(error),
             },
         )
         if isinstance(error, TelegramForbiddenError):
+            return
+        # Without the locale attribute no handler had accepted the message yet.
+        message = event.update.message
+        accepted = hasattr(error, USER_LOCALE_ATTRIBUTE)
+        if message is not None and not accepted and not is_addressed_to_bot(message):
             return
         locale = getattr(error, USER_LOCALE_ATTRIBUTE, Locale.RU)
         try:
@@ -106,6 +122,24 @@ async def _reply(update: Update, text: str) -> None:
         with suppress(TelegramAPIError):
             await callback.answer()
         await callback.message.answer(text)
+
+
+def _causes(error: BaseException) -> list[BaseException]:
+    causes: list[BaseException] = []
+    seen = {id(error)}
+    current = error.__cause__ or error.__context__
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        causes.append(current)
+        current = current.__cause__ or current.__context__
+    return causes
+
+
+def _sqlstate(error: BaseException) -> str | None:
+    for item in (error, *_causes(error)):
+        if isinstance(state := getattr(item, "sqlstate", None), str):
+            return state
+    return None
 
 
 def _update_kind(update: Update) -> str:

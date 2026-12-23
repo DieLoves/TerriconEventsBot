@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
@@ -14,12 +16,13 @@ from aiogram.dispatcher.event.bases import CancelHandler, SkipHandler
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.methods import AnswerCallbackQuery, SendMessage, TelegramMethod
 from aiogram.types import CallbackQuery, Message, Update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from terricon_events_bot.application.users import UserContext, UserService
 from terricon_events_bot.composition import Foundation, build_foundation
 from terricon_events_bot.config import Settings
 from terricon_events_bot.domain.enums import Locale
+from terricon_events_bot.infrastructure.logging import JsonFormatter
 from terricon_events_bot.infrastructure.models import User
 from terricon_events_bot.localization import LocalizationCatalog
 from terricon_events_bot.runtime import build_dispatcher
@@ -376,3 +379,152 @@ async def test_production_bot_tolerates_expired_button_queries() -> None:
         )
     finally:
         await foundation.close()
+
+
+def group_update(**content: Any) -> dict[str, Any]:
+    payload = message("supergroup")
+    del payload["text"]
+    return {"update_id": 1, "message": {**payload, **content}}
+
+
+ORDINARY_GROUP_CONTENT: list[dict[str, Any]] = [
+    {"text": "see you tomorrow"},
+    {"new_chat_members": [{"id": 100200300, "is_bot": False, "first_name": "Name"}]},
+    {"left_chat_member": {"id": 100200300, "is_bot": False, "first_name": "Name"}},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ORDINARY_GROUP_CONTENT, ids=["text", "join", "leave"])
+async def test_ordinary_group_message_gets_no_error_reply_before_the_user_is_loaded(
+    content: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    harness = build_harness()
+    harness.users.resolve = AsyncMock(side_effect=SQLAlchemyError("database is down"))
+
+    await feed(harness, group_update(**content), broken)
+
+    assert harness.session.methods == []
+    assert [item for item in caplog.records if item.levelno >= logging.ERROR]
+
+
+@pytest.mark.asyncio
+async def test_group_command_is_answered_when_the_user_cannot_be_loaded() -> None:
+    harness = build_harness()
+    harness.users.resolve = AsyncMock(side_effect=SQLAlchemyError("database is down"))
+
+    await feed(harness, group_update(text="/status"), broken)
+
+    assert harness.texts() == [GENERIC_RU]
+
+
+FORBIDDEN_RU = LOCALIZATIONS.get(Locale.RU, "errors.forbidden")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("update", "replies"),
+    [
+        *((group_update(**content), []) for content in ORDINARY_GROUP_CONTENT),
+        (group_update(text="/status"), [FORBIDDEN_RU]),
+        (message_update(), [FORBIDDEN_RU]),
+    ],
+    ids=["group-text", "group-join", "group-leave", "group-command", "private-text"],
+)
+async def test_access_denial_stays_silent_for_ordinary_group_messages(
+    update: dict[str, Any], replies: list[str]
+) -> None:
+    harness = build_harness()
+    harness.users.resolve = AsyncMock(return_value=None)
+    handled: list[object] = []
+
+    async def handler(event: Message) -> None:
+        handled.append(event)
+
+    await feed(harness, update, handler)
+
+    assert harness.texts() == replies
+    assert handled == []
+
+
+@pytest.mark.asyncio
+async def test_access_denial_still_answers_a_group_button() -> None:
+    harness = build_harness()
+    harness.users.resolve = AsyncMock(return_value=None)
+    update = callback_update()
+    update["callback_query"]["message"] = message("supergroup")
+
+    await feed(harness, update, broken)
+
+    assert [(item.text, item.show_alert) for item in harness.alerts()] == [(FORBIDDEN_RU, True)]
+
+
+class DriverError(Exception):
+    def __init__(self, sqlstate: str) -> None:
+        super().__init__(QUOTED)
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sqlstate", ["23505", "57P01"])
+async def test_error_log_names_the_cause_chain_and_sqlstate(
+    sqlstate: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def failed_query(event: Message) -> None:
+        try:
+            try:
+                raise DriverError(sqlstate)
+            except DriverError:
+                raise KeyError(QUOTED)  # noqa: B904 - the implicit context is the point
+        except KeyError as error:
+            raise IntegrityError(QUOTED, {"body": QUOTED}, error) from error
+
+    harness = build_harness()
+
+    await feed(harness, message_update(), failed_query)
+
+    (record,) = [item for item in caplog.records if item.levelno >= logging.ERROR]
+    line = JsonFormatter().format(record)
+    logged = json.loads(line)
+    assert logged["cause_types"] == ["KeyError", "DriverError"]
+    assert logged["sqlstate"] == sqlstate
+    assert SECRET not in line
+    assert "100200300" not in line
+
+
+@pytest.mark.asyncio
+async def test_cyclic_cause_chain_is_logged_once(caplog: pytest.LogCaptureFixture) -> None:
+    async def cyclic(event: Message) -> None:
+        first, second = RuntimeError(), ValueError()
+        first.__cause__, second.__cause__ = second, first
+        raise first
+
+    harness = build_harness()
+
+    async with asyncio.timeout(5):
+        await feed(harness, message_update(), cyclic)
+
+    (record,) = [item for item in caplog.records if item.levelno >= logging.ERROR]
+    assert record.__dict__["cause_types"] == ["ValueError"]
+    assert record.__dict__["sqlstate"] is None
+    assert harness.texts() == [GENERIC_KZ]
+
+
+@pytest.mark.asyncio
+async def test_dropped_expired_answer_leaves_a_debug_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def answer(callback: CallbackQuery) -> None:
+        await callback.answer()
+
+    harness = build_harness()
+    harness.session.refusals[AnswerCallbackQuery] = bad_request(EXPIRED)
+    caplog.set_level(logging.DEBUG, logger="terricon_events_bot.telegram.errors")
+
+    await feed(harness, callback_update(), answer)
+
+    (record,) = [
+        item for item in caplog.records if item.name == "terricon_events_bot.telegram.errors"
+    ]
+    assert record.levelno == logging.DEBUG
+    assert record.getMessage() == "Expired button query answer dropped"
