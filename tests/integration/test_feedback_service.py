@@ -99,8 +99,8 @@ async def test_feedback_wizard_rate_limit_block_and_two_way_dialogue(
     assert notification.telegram_file_id == "photo-file-id"
     await service.attach_admin_message(notification.ticket_id, -100500, 77)
 
-    await service.begin_admin_reply(admin_id, notification.ticket_id)
-    assert await service.pending_admin_reply(admin_id) == notification.ticket_id
+    await service.begin_admin_reply(admin_id, notification.ticket_id, -100500)
+    assert await service.pending_admin_reply(admin_id, -100500) == notification.ticket_id
     await service.complete_admin_reply(admin_id, notification.ticket_id, "Please retry", 88)
     reply = await service.add_user_reply(user_id, body="It works now")
     assert reply.continuation
@@ -143,14 +143,14 @@ async def test_closing_ticket_is_idempotent_and_clears_pending_admin_reply(
     await service.set_text(user_id, "Close once")
     await service.set_photo(user_id, None)
     notification = await service.confirm(user_id)
-    await service.begin_admin_reply(admin_id, notification.ticket_id)
+    await service.begin_admin_reply(admin_id, notification.ticket_id, -100500)
 
     first = await service.close(notification.ticket_id)
     second = await service.close(notification.ticket_id)
 
     assert first is True
     assert second is False
-    assert await service.pending_admin_reply(admin_id) is None
+    assert await service.pending_admin_reply(admin_id, -100500) is None
 
 
 @pytest.mark.asyncio
@@ -240,3 +240,44 @@ async def test_open_ticket_list_uses_two_batched_queries(
     assert len(tickets) == 2
     assert len(statements) == 2
     assert all(len(ticket.messages) == 1 for ticket in tickets)
+
+
+@pytest.mark.asyncio
+async def test_admin_reply_mode_is_bound_to_its_chat(
+    feedback_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = feedback_database
+    user_id = await add_user(session_factory, 7_100_008)
+    admin_id = await add_user(session_factory, 7_100_009)
+    service = FeedbackService(session_factory)
+    await service.begin(user_id, FeedbackKind.ERROR)
+    await service.set_text(user_id, "Bound to chat")
+    await service.set_photo(user_id, None)
+    notification = await service.confirm(user_id)
+
+    await service.begin_admin_reply(admin_id, notification.ticket_id, -100500)
+    assert await service.pending_admin_reply(admin_id, 7_100_009) is None
+    assert await service.pending_admin_reply(admin_id, -100500) == notification.ticket_id
+
+    await service.begin_admin_reply(admin_id, notification.ticket_id, 7_100_009)
+    assert await service.pending_admin_reply(admin_id, -100500) is None
+    assert await service.pending_admin_reply(admin_id, 7_100_009) == notification.ticket_id
+
+
+@pytest.mark.asyncio
+async def test_admin_reply_mode_without_a_chat_is_deleted(
+    feedback_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = feedback_database
+    admin_id = await add_user(session_factory, 7_100_010)
+    async with session_factory() as session:
+        async with session.begin():
+            session.add(
+                FsmState(user_id=admin_id, scope="admin_reply", state="text", data={"ticket_id": 1})
+            )
+    service = FeedbackService(session_factory)
+
+    assert await service.pending_admin_reply(admin_id, -100500) is None
+
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(FsmState)) == 0

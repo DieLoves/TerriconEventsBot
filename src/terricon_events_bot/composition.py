@@ -212,6 +212,7 @@ def build_foundation(settings: Settings, project_root: Path) -> Foundation:
             sync_service,
             feedback_gateway,
             user_service,
+            admin_chat_id=settings.resolved_admin_chat_id,
         ),
     )
     # Registered once on the parent: sibling routers would otherwise each resolve

@@ -18,7 +18,7 @@ from terricon_events_bot.application.broadcasts import (
     BroadcastStateError,
 )
 from terricon_events_bot.application.delivery import TelegramSendError
-from terricon_events_bot.application.feedback import FeedbackService
+from terricon_events_bot.application.feedback import FeedbackService, FeedbackTicketView
 from terricon_events_bot.application.operations import (
     JobAlreadyRunningError,
     SyncRunner,
@@ -46,6 +46,10 @@ from terricon_events_bot.telegram.callbacks import (
 from terricon_events_bot.telegram.feedback import AiogramFeedbackGateway
 from terricon_events_bot.telegram.middleware import UserContextMiddleware
 
+_WRONG_CHAT_TEXT = "Команда доступна только в личном чате с ботом или в админ-чате."
+_MESSAGE_LIMIT = 4096
+_HIDDEN_MESSAGES = "… ранние сообщения скрыты"
+
 
 class AdminTelegramController:
     def __init__(
@@ -56,6 +60,8 @@ class AdminTelegramController:
         sync: SyncRunner,
         feedback_gateway: AiogramFeedbackGateway,
         users: UserService,
+        *,
+        admin_chat_id: int,
     ) -> None:
         self._admin = admin
         self._feedback = feedback
@@ -63,6 +69,7 @@ class AdminTelegramController:
         self._sync = sync
         self._feedback_gateway = feedback_gateway
         self._users = users
+        self._admin_chat_id = admin_chat_id
 
     async def menu(self, message: Message, is_admin: bool) -> None:
         if not await self._require_message_admin(message, is_admin):
@@ -152,6 +159,9 @@ class AdminTelegramController:
     async def broadcast(self, message: Message, is_admin: bool) -> None:
         if not await self._require_message_admin(message, is_admin):
             return
+        await self._ask_audience(message)
+
+    async def _ask_audience(self, message: Message) -> None:
         await message.answer(
             "Выберите аудиторию рассылки.",
             reply_markup=InlineKeyboardMarkup(
@@ -175,6 +185,8 @@ class AdminTelegramController:
     async def cancel(self, message: Message, current_user: User, is_admin: bool) -> None:
         if not is_admin:
             raise SkipHandler
+        if not await self._require_message_admin(message, is_admin):
+            return
         cancelled = await self._feedback.cancel_admin_reply(current_user.id)
         draft = await self._broadcasts.active_draft(current_user.telegram_id)
         if draft is not None:
@@ -220,7 +232,7 @@ class AdminTelegramController:
         elif callback_data.action is AdminAction.BROADCAST and isinstance(
             callback.message, Message
         ):
-            await self.broadcast(callback.message, True)
+            await self._ask_audience(callback.message)
         else:
             await callback.message.answer("Администрирование", reply_markup=self._admin_keyboard())
 
@@ -246,9 +258,11 @@ class AdminTelegramController:
             if ticket.status is TicketStatus.CLOSED:
                 await callback.answer("Обращение уже закрыто.", show_alert=True)
                 return
-            await self._feedback.begin_admin_reply(current_user.id, ticket.ticket_id)
-            await callback.answer()
             if callback.message is not None:
+                await self._feedback.begin_admin_reply(
+                    current_user.id, ticket.ticket_id, callback.message.chat.id
+                )
+                await callback.answer()
                 await callback.message.answer(
                     f"Введите ответ для обращения #{ticket.ticket_id}. /cancel — отменить."
                 )
@@ -347,14 +361,16 @@ class AdminTelegramController:
         if not is_admin or (message.text is not None and message.text.startswith("/")):
             # Commands keep their meaning even while a reply or broadcast is pending.
             raise SkipHandler
-        ticket_id = await self._feedback.pending_admin_reply(current_user.id)
+        if not self._is_allowed_chat(message.chat.id, current_user.telegram_id):
+            raise SkipHandler
+        ticket_id = await self._feedback.pending_admin_reply(current_user.id, message.chat.id)
         if ticket_id is not None:
-            if not message.text:
-                await message.answer("Ответ должен быть текстовым сообщением.")
-                return
             ticket = await self._feedback.ticket(ticket_id)
             if ticket is None or ticket.status is TicketStatus.CLOSED:
-                await message.answer("Обращение уже недоступно.")
+                await self._feedback.cancel_admin_reply(current_user.id)
+                raise SkipHandler
+            if not message.text:
+                await message.answer("Ответ должен быть текстовым сообщением.")
                 return
             try:
                 telegram_message_id = await self._feedback_gateway.send_user_reply(
@@ -484,13 +500,9 @@ class AdminTelegramController:
         await message.answer("Блокировка обновлена.")
 
     @staticmethod
-    def _ticket_text(ticket: object) -> str:
-        from terricon_events_bot.application.feedback import FeedbackTicketView
-
-        if not isinstance(ticket, FeedbackTicketView):
-            raise TypeError("ticket must be a FeedbackTicketView")
+    def _ticket_text(ticket: FeedbackTicketView) -> str:
         username = f"@{ticket.username}" if ticket.username else "не указан"
-        lines = [
+        header = [
             f"Обращение #{ticket.ticket_id}",
             f"Тип: {ticket.kind.value}",
             f"Статус: {ticket.status.value}",
@@ -498,12 +510,28 @@ class AdminTelegramController:
             f"Username: {username}",
             "",
         ]
+        entries: list[tuple[str, str, str]] = []
         for author, body, file_id in ticket.messages:
             prefix = "Пользователь" if author is FeedbackAuthor.USER else "Администратор"
-            lines.append(f"{prefix}: {body or '[фото]'}")
-            if file_id:
-                lines.append("Фото приложено.")
-        return "\n".join(lines)[:4096]
+            photo = "\nФото приложено." if file_id else ""
+            entries.append((f"{prefix}: ", body or "[фото]", photo))
+
+        blocks = ["".join(entry) for entry in entries]
+        text = "\n".join(header + blocks)
+        hidden = 0
+        while _utf16_length(text) > _MESSAGE_LIMIT and hidden < len(blocks) - 1:
+            hidden += 1
+            text = "\n".join([*header, _HIDDEN_MESSAGES, *blocks[hidden:]])
+        if _utf16_length(text) <= _MESSAGE_LIMIT:
+            return text
+
+        # Even the latest message does not fit: keep its author, its end and the photo note.
+        prefix, body, photo = entries[-1]
+        head = "\n".join([*header, *([_HIDDEN_MESSAGES] if hidden else []), f"{prefix}…"])
+        budget = _MESSAGE_LIMIT - _utf16_length(head) - _utf16_length(photo)
+        # "ignore" drops the half of a surrogate pair left at the cut.
+        tail = body.encode("utf-16-le")[-2 * budget :].decode("utf-16-le", "ignore")
+        return f"{head}{tail}{photo}"
 
     @staticmethod
     def _missing_locales(draft: BroadcastDraft) -> tuple[Locale, ...]:
@@ -620,19 +648,32 @@ class AdminTelegramController:
             raise TypeError("callback_data must be a CallbackData instance")
         return InlineKeyboardButton(text=text, callback_data=callback_data.pack())
 
-    @staticmethod
-    async def _require_message_admin(message: Message, is_admin: bool) -> bool:
-        if is_admin:
-            return True
-        await message.answer("Команда доступна только администраторам.")
-        return False
+    def _is_allowed_chat(self, chat_id: int, telegram_id: int) -> bool:
+        # A private chat with the bot has the same ID as the user.
+        return chat_id in (telegram_id, self._admin_chat_id)
 
-    @staticmethod
-    async def _require_callback_admin(callback: CallbackQuery, is_admin: bool) -> bool:
-        if is_admin:
-            return True
-        await callback.answer("Действие доступно только администраторам.", show_alert=True)
-        return False
+    # Every admin command and admin button passes one of these two checks.
+    async def _require_message_admin(self, message: Message, is_admin: bool) -> bool:
+        if not is_admin:
+            await message.answer("Команда доступна только администраторам.")
+            return False
+        if message.from_user is None or not self._is_allowed_chat(
+            message.chat.id, message.from_user.id
+        ):
+            await message.answer(_WRONG_CHAT_TEXT)
+            return False
+        return True
+
+    async def _require_callback_admin(self, callback: CallbackQuery, is_admin: bool) -> bool:
+        if not is_admin:
+            await callback.answer("Действие доступно только администраторам.", show_alert=True)
+            return False
+        if callback.message is None or not self._is_allowed_chat(
+            callback.message.chat.id, callback.from_user.id
+        ):
+            await callback.answer(_WRONG_CHAT_TEXT, show_alert=True)
+            return False
+        return True
 
     @staticmethod
     def _positive_id(value: str | None) -> int | None:
@@ -640,6 +681,10 @@ class AdminTelegramController:
             return None
         result = int(value.strip())
         return result if result > 0 else None
+
+
+def _utf16_length(value: str) -> int:
+    return len(value.encode("utf-16-le")) // 2
 
 
 def build_admin_router(
