@@ -40,6 +40,7 @@ from terricon_events_bot.localization import LocalizationCatalog
 from terricon_events_bot.telegram.admin import AdminTelegramController, build_admin_router
 from terricon_events_bot.telegram.broadcasts import AiogramBroadcastGateway
 from terricon_events_bot.telegram.delivery import AiogramTelegramGateway
+from terricon_events_bot.telegram.errors import ExpiredCallbackMiddleware
 from terricon_events_bot.telegram.feedback import (
     AiogramFeedbackGateway,
     FeedbackTelegramController,
@@ -142,6 +143,7 @@ def build_foundation(settings: Settings, project_root: Path) -> Foundation:
         ),
     )
     bot = Bot(token=settings.telegram_bot_token.get_secret_value())
+    bot.session.middleware(ExpiredCallbackMiddleware())
     digest_renderer = DigestRenderer(localizations, timezone=settings.timezone)
     quiet_hours = QuietHours(
         settings.timezone,
