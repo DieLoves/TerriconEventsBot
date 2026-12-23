@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from terricon_events_bot.domain.enums import (
@@ -326,6 +327,41 @@ def digest_entry_type(
     return None
 
 
+def _delivery_is_held() -> ColumnElement[bool]:
+    """The event has a change nobody has been assigned yet, so its story is incomplete.
+
+    A digest assembled now would contradict the event or lose what that change completes.
+    """
+    return (
+        select(DomainChange.id)
+        .where(
+            DomainChange.event_id == NotificationDelivery.event_id,
+            DomainChange.materialized_at.is_(None),
+        )
+        .correlate(NotificationDelivery)
+        .exists()
+    )
+
+
+def _event_is_unannounced() -> ColumnElement[bool]:
+    """The user's announcement of the event was skipped and nothing else reached them."""
+    other = aliased(NotificationDelivery)
+    same_event = and_(
+        other.user_id == NotificationDelivery.user_id,
+        other.event_id == NotificationDelivery.event_id,
+    )
+    skipped_announcement = select(other.id).where(
+        same_event,
+        other.notification_type == NotificationType.NEW_EVENT,
+        other.status == DeliveryStatus.SKIPPED,
+    )
+    sent = select(other.id).where(same_event, other.status == DeliveryStatus.SENT)
+    return and_(
+        skipped_announcement.correlate(NotificationDelivery).exists(),
+        ~sent.correlate(NotificationDelivery).exists(),
+    )
+
+
 class OutboxService:
     def __init__(
         self,
@@ -382,8 +418,6 @@ class OutboxService:
                         )
                     ).all()
                 )
-                if not changes:
-                    return MaterializeResult(0, 0, 0)
                 ended_event_ids, started_event_ids = await self._past_event_ids(
                     session, {change.event_id for change in changes}, now
                 )
@@ -421,15 +455,17 @@ class OutboxService:
                             )
                             inserted += len(result.scalars().all())
                     change.materialized_at = now
-                change_ids = [change.id for change in changes]
+                await session.flush()
+                # Not only the recipients of these changes: a delivery held earlier is free
+                # once its event has no waiting changes, whoever those were for.
                 user_ids = tuple(
                     (
                         await session.scalars(
                             select(NotificationDelivery.user_id)
                             .where(
-                                NotificationDelivery.domain_change_id.in_(change_ids),
                                 NotificationDelivery.status == DeliveryStatus.PENDING,
                                 NotificationDelivery.outbox_id.is_(None),
+                                ~_delivery_is_held(),
                             )
                             .distinct()
                             .order_by(NotificationDelivery.user_id)
@@ -525,6 +561,7 @@ class OutboxService:
                         NotificationDelivery.user_id == user_id,
                         NotificationDelivery.status == DeliveryStatus.PENDING,
                         NotificationDelivery.outbox_id.is_(None),
+                        ~_delivery_is_held(),
                     )
                     .order_by(NotificationDelivery.id)
                 )
@@ -540,52 +577,52 @@ class OutboxService:
             )
             return False
         available_at = self._quiet_hours.delivery_time(now)
-        quiet = available_at > now
-        if quiet:
-            batch_key = f"quiet:{user_id}:{available_at.isoformat()}"
-            active = (
-                await session.scalars(
-                    select(NotificationOutbox)
-                    .where(
-                        NotificationOutbox.user_id == user_id,
-                        or_(
-                            NotificationOutbox.batch_key == batch_key,
-                            NotificationOutbox.batch_key.startswith(f"{batch_key}:"),
-                        ),
-                        NotificationOutbox.status.in_(
-                            (
-                                DeliveryStatus.PENDING,
-                                DeliveryStatus.PROCESSING,
-                                DeliveryStatus.RETRY_WAIT,
-                            )
-                        ),
-                    )
-                    .with_for_update()
+        active = (
+            await session.scalars(
+                select(NotificationOutbox)
+                .where(
+                    NotificationOutbox.user_id == user_id,
+                    NotificationOutbox.status.in_(
+                        (
+                            DeliveryStatus.PENDING,
+                            DeliveryStatus.PROCESSING,
+                            DeliveryStatus.RETRY_WAIT,
+                        )
+                    ),
                 )
-            ).all()
-            # Only a batch that is still to be assembled can take new deliveries: the parts
-            # of an assembled one never change.
-            outbox = next(
-                (
-                    item
-                    for item in active
-                    if item.status is DeliveryStatus.PENDING and _is_unassembled(item.payload)
-                ),
-                None,
+                .order_by(NotificationOutbox.id)
+                .with_for_update()
             )
-            if outbox is None and any(item.batch_key == batch_key for item in active):
-                batch_key = f"{batch_key}:{pending_ids[0]}"
-        else:
-            digest = hashlib.sha256(
-                ",".join(str(item) for item in pending_ids).encode()
-            ).hexdigest()
-            batch_key = f"digest:{user_id}:{digest}"
-            outbox = None
+        ).all()
+        # Changes of one event are summed up only within a batch, so a waiting batch takes
+        # everything new, also a night one in the morning. Only a batch that is still to be
+        # assembled can: the parts of an assembled one never change.
+        outbox = next(
+            (
+                item
+                for item in active
+                if item.status is DeliveryStatus.PENDING
+                and item.available_at <= available_at
+                and _is_unassembled(item.payload)
+            ),
+            None,
+        )
         created = outbox is None
         if outbox is None:
+            batch_id = uuid4()
+            if available_at > now:
+                batch_key = f"quiet:{user_id}:{available_at.isoformat()}"
+            else:
+                digest = hashlib.sha256(
+                    ",".join(str(item) for item in pending_ids).encode()
+                ).hexdigest()
+                batch_key = f"digest:{user_id}:{digest}"
+            # A delivery detached from a batch still in sending may lead to the same key.
+            if any(item.batch_key == batch_key for item in active):
+                batch_key = f"{batch_key}:{batch_id}"
             outbox = NotificationOutbox(
                 user_id=user_id,
-                batch_id=uuid4(),
+                batch_id=batch_id,
                 batch_key=batch_key,
                 status=DeliveryStatus.PENDING,
                 payload=dict(_UNASSEMBLED),
@@ -752,7 +789,17 @@ class DeliveryWorker:
                 locale = (
                     await session.scalars(select(User.locale).where(User.id == outbox.user_id))
                 ).one()
-                entries = await self._digest_entries(session, outbox_id, locale, now)
+                rows = await self._batch_rows(session, outbox_id)
+                held_ids = [row.id for row in rows if row.is_held]
+                if held_ids:
+                    await session.execute(
+                        update(NotificationDelivery)
+                        .where(NotificationDelivery.id.in_(held_ids))
+                        .values(status=DeliveryStatus.PENDING, outbox_id=None)
+                    )
+                entries = await self._digest_entries(
+                    session, [row for row in rows if not row.is_held], locale, now
+                )
                 shown_ids = [item for entry in entries for item in entry.delivery_ids]
                 await session.execute(
                     update(NotificationDelivery)
@@ -782,11 +829,10 @@ class DeliveryWorker:
                 }
                 return False
 
-    async def _digest_entries(
-        self, session: AsyncSession, outbox_id: int, locale: Locale, now: datetime
-    ) -> tuple[DigestEntry, ...]:
-        """Describe the events of the batch as they are now, without the outdated ones."""
-        rows = (
+    @staticmethod
+    async def _batch_rows(session: AsyncSession, outbox_id: int) -> Sequence[Any]:
+        # One statement: the event and its waiting changes must come from one snapshot.
+        return (
             await session.execute(
                 select(
                     NotificationDelivery.id,
@@ -798,6 +844,8 @@ class DeliveryWorker:
                     Event.registration_url,
                     Event.recording_url,
                     Event.event_type,
+                    _delivery_is_held().label("is_held"),
+                    _event_is_unannounced().label("is_unannounced"),
                 )
                 .join(DomainChange, DomainChange.id == NotificationDelivery.domain_change_id)
                 .join(Event, Event.id == NotificationDelivery.event_id)
@@ -809,6 +857,11 @@ class DeliveryWorker:
                 )
             )
         ).all()
+
+    async def _digest_entries(
+        self, session: AsyncSession, rows: Sequence[Any], locale: Locale, now: datetime
+    ) -> tuple[DigestEntry, ...]:
+        """Describe the events of the batch as they are now, without the outdated ones."""
         event_ids = sorted({row.event_id for row in rows})
         localizations = (
             (
@@ -832,6 +885,8 @@ class DeliveryWorker:
         for event_id, event_rows in grouped.items():
             event = event_rows[0]
             types = {row.notification_type for row in event_rows}
+            if event.is_unannounced:
+                types.add(NotificationType.NEW_EVENT)
             # A new event is announced with its current data, whatever changed since.
             changes = (
                 {}
