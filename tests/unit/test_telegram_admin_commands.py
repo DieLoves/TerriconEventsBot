@@ -320,7 +320,7 @@ def sent_texts(session: FakeTelegramSession) -> list[str]:
         "/status",
         "/stats",
         "/sync",
-        "/confirm_missing 5",
+        "/confirm_missing a1b2c3",
         "/reclassify 1",
         "/tickets",
         "/block 7",
@@ -346,18 +346,17 @@ async def test_admin_command_is_refused_in_a_foreign_chat(tmp_path: Path, comman
 @pytest.mark.parametrize(
     ("command", "expected", "result", "reply"),
     [
-        ("12", 12, MissingConfirmation(12, confirmed=True), "Подтверждено событий: 12."),
-        ("12", 12, MissingConfirmation(0, confirmed=False), "Подтверждать нечего"),
-        ("12", 12, MissingConfirmation(20, confirmed=False), "Ничего не подтверждено."),
-        ("", None, MissingConfirmation(20, confirmed=False), "Ничего не подтверждено."),
-        ("all", None, MissingConfirmation(20, confirmed=False), "Ничего не подтверждено."),
-        ("²", None, MissingConfirmation(20, confirmed=False), "Ничего не подтверждено."),
+        ("a1b2c3", "a1b2c3", MissingConfirmation(12, "a1b2c3", True), "Подтверждено событий: 12."),
+        ("a1b2c3", "a1b2c3", MissingConfirmation(0, None, False), "Подтверждать нечего"),
+        ("A1B2C3", "a1b2c3", MissingConfirmation(20, "d4e5f6", False), "Ничего не подтверждено."),
+        ("", None, MissingConfirmation(20, "d4e5f6", False), "Ничего не подтверждено."),
+        ("20", "20", MissingConfirmation(20, "d4e5f6", False), "Ничего не подтверждено."),
     ],
 )
-async def test_confirm_missing_passes_the_number_and_reports_the_result(
+async def test_confirm_missing_passes_the_code_and_reports_the_result(
     tmp_path: Path,
     command: str,
-    expected: int | None,
+    expected: str | None,
     result: MissingConfirmation,
     reply: str,
 ) -> None:
@@ -374,7 +373,7 @@ async def test_confirm_missing_passes_the_number_and_reports_the_result(
 
     (text,) = sent_texts(session)
     assert text.startswith(reply)
-    assert text.endswith("/confirm_missing 20") is (result.count == 20)
+    assert text.endswith("/confirm_missing d4e5f6") is (result.count == 20)
     admin.confirm_missing.assert_awaited_once_with(expected)
 
 
@@ -392,7 +391,7 @@ async def test_confirm_missing_is_refused_for_a_regular_user(tmp_path: Path) -> 
         is_admin=False,
     )
 
-    await feed_text(dispatcher, "/confirm_missing 5")
+    await feed_text(dispatcher, "/confirm_missing a1b2c3")
 
     admin.confirm_missing.assert_not_awaited()
 

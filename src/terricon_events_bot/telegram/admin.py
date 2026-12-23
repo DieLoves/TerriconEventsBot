@@ -111,7 +111,8 @@ class AdminTelegramController:
     ) -> None:
         if not await self._require_message_admin(message, is_admin):
             return
-        result = await self._admin.confirm_missing(self._positive_id(command.args))
+        code = (command.args or "").strip().lower()
+        result = await self._admin.confirm_missing(code or None)
         if not result.count:
             await message.answer("Подтверждать нечего: массово пропавших событий нет.")
             return
@@ -119,7 +120,7 @@ class AdminTelegramController:
             await message.answer(
                 f"Ничего не подтверждено. Сейчас пропавших событий: {result.count}.\n"
                 "Если они действительно удалены с сайта, отправьте:\n"
-                f"/confirm_missing {result.count}"
+                f"/confirm_missing {result.code}"
             )
             return
         await message.answer(
@@ -472,11 +473,19 @@ class AdminTelegramController:
             source = f"резерв getAllEvents с {status.fallback_since or 'нет данных'}"
         else:
             source = "нет данных"
+        # The alert is sent once, and the set may have changed since.
+        missing = (
+            f"Массово пропавшие события: {status.suspected_missing}. Если они действительно "
+            f"удалены с сайта: /confirm_missing {status.missing_code}\n"
+            if status.suspected_missing
+            else ""
+        )
         return (
             "Состояние приложения\n"
             f"Источник: {source}\n"
             f"Baseline: {status.baseline_completed_at or 'нет'}\n"
             f"Последняя полная синхронизация: {status.last_full_success_at or 'нет'}\n"
+            f"{missing}"
             f"Endpoint с ошибками: {status.endpoint_failures}\n"
             f"Классификация в очереди: {status.pending_classifications}\n"
             f"Outbox в очереди: {status.pending_outbox}\n"

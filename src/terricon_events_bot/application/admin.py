@@ -8,7 +8,7 @@ from typing import Protocol
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from terricon_events_bot.application.sync import MASS_MISSING_ALERT
+from terricon_events_bot.application.sync import MASS_MISSING_ALERT, missing_code
 from terricon_events_bot.domain.enums import (
     BroadcastStatus,
     ClassificationStatus,
@@ -68,6 +68,8 @@ class AdminStatus:
     unfinished_broadcasts: int
     source: SyncSource | None = None
     fallback_since: datetime | None = None
+    suspected_missing: int = 0
+    missing_code: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,9 +86,10 @@ class AdminStats:
 
 @dataclass(frozen=True, slots=True)
 class MissingConfirmation:
-    """``count`` is the size of the suspected set the decision was compared with."""
+    """``count`` and ``code`` describe the suspected set the decision was compared with."""
 
     count: int
+    code: str | None
     confirmed: bool
 
 
@@ -150,6 +153,7 @@ class AdminService:
                 .select_from(Broadcast)
                 .where(Broadcast.status.in_((BroadcastStatus.READY, BroadcastStatus.RUNNING)))
             )
+        suspected = sync.suspected_missing_ids if sync else []
         return AdminStatus(
             sync.baseline_completed_at if sync else None,
             sync.last_full_success_at if sync else None,
@@ -171,6 +175,8 @@ class AdminService:
             unfinished_broadcasts or 0,
             source,
             sync.fallback_since if sync else None,
+            len(suspected),
+            missing_code(suspected) if suspected else None,
         )
 
     async def stats(self) -> AdminStats:
@@ -261,21 +267,22 @@ class AdminService:
                 classification.last_error_code = None
                 classification.result_metadata = metadata
 
-    async def confirm_missing(self, expected: int | None) -> MissingConfirmation:
+    async def confirm_missing(self, expected: str | None) -> MissingConfirmation:
         """Release the events held back by the last suspicious cycle.
 
-        ``expected`` is the number the admin saw. The set may have grown since the
-        single alert, so nothing changes unless it equals the current size.
+        ``expected`` is the code of the set the admin saw. The set may have changed since
+        the single alert, so nothing happens unless it is the code of the current one.
         """
         now = self._now()
         async with self._session_factory() as session:
             async with session.begin():
                 sync_state = await session.get(SyncState, 1, with_for_update=True)
                 if sync_state is None or not sync_state.suspected_missing_ids:
-                    return MissingConfirmation(0, confirmed=False)
+                    return MissingConfirmation(0, None, confirmed=False)
                 confirmed = sync_state.suspected_missing_ids
-                if expected != len(confirmed):
-                    return MissingConfirmation(len(confirmed), confirmed=False)
+                code = missing_code(confirmed)
+                if expected != code:
+                    return MissingConfirmation(len(confirmed), code, confirmed=False)
                 sync_state.confirmed_missing_ids = sorted(
                     {*sync_state.confirmed_missing_ids, *confirmed}
                 )
@@ -289,7 +296,7 @@ class AdminService:
                     )
                     .values(resolved_at=now)
                 )
-                return MissingConfirmation(len(confirmed), confirmed=True)
+                return MissingConfirmation(len(confirmed), code, confirmed=True)
 
     async def broadcast_delivery_report(self, broadcast_id: int) -> dict[DeliveryStatus, int]:
         async with self._session_factory() as session:

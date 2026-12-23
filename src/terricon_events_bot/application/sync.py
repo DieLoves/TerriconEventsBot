@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
@@ -72,6 +73,12 @@ _COMMON_FIELDS = (
 )
 
 
+def missing_code(source_ids: Collection[int]) -> str:
+    """Name a set of missing events, so that a confirmation cannot apply to another set."""
+    value = ",".join(str(source_id) for source_id in sorted(source_ids))
+    return hashlib.sha256(value.encode()).hexdigest()[:6]
+
+
 class TerriconSource(Protocol):
     async def fetch_stage(self, locale: Locale) -> EndpointPayload: ...
 
@@ -129,8 +136,6 @@ class _MergedEvent:
 class _AlertData:
     kind: str
     details: dict[str, object]
-    # Otherwise every repeated cycle is sent to the admin again.
-    once_per_episode: bool = False
 
 
 class SyncService:
@@ -401,6 +406,8 @@ class SyncService:
             held_missing = await self._hold_mass_missing(
                 session, sync_state, observed_all, alerts, resolved_alerts
             )
+        else:
+            self._release_listed_missing(sync_state, observed_all, alerts, resolved_alerts)
         created, updated_events, hidden = await self._merge_events(
             session,
             merged,
@@ -458,7 +465,6 @@ class SyncService:
                         if outcome.source is SyncSource.STAGE and not outcome.succeeded
                     },
                 },
-                once_per_episode=True,
             )
 
     async def _hold_mass_missing(
@@ -487,16 +493,39 @@ class SyncService:
             len(unconfirmed) < _MASS_MISSING_MIN_EVENTS
             or len(unconfirmed) * 100 <= (available or 0) * _MASS_MISSING_MAX_PERCENT
         ):
-            sync_state.suspected_missing_ids = []
+            unconfirmed = []
+        self._set_suspected_missing(sync_state, unconfirmed, alerts, resolved_alerts)
+        return frozenset(unconfirmed)
+
+    @classmethod
+    def _release_listed_missing(
+        cls,
+        sync_state: SyncState,
+        observed_all: set[int],
+        alerts: dict[str, _AlertData],
+        resolved_alerts: set[str],
+    ) -> None:
+        """A suspected event listed by the fallback is not missing any more."""
+        suspected = sync_state.suspected_missing_ids
+        remaining = [source_id for source_id in suspected if source_id not in observed_all]
+        if len(remaining) < len(suspected):
+            cls._set_suspected_missing(sync_state, remaining, alerts, resolved_alerts)
+
+    @staticmethod
+    def _set_suspected_missing(
+        sync_state: SyncState,
+        source_ids: Collection[int],
+        alerts: dict[str, _AlertData],
+        resolved_alerts: set[str],
+    ) -> None:
+        sync_state.suspected_missing_ids = list(source_ids)
+        if not source_ids:
             resolved_alerts.add(MASS_MISSING_ALERT)
-            return frozenset()
-        sync_state.suspected_missing_ids = list(unconfirmed)
+            return
         alerts[MASS_MISSING_ALERT] = _AlertData(
             kind=MASS_MISSING_ALERT,
-            details={"affected": len(unconfirmed)},
-            once_per_episode=True,
+            details={"affected": len(source_ids), "code": missing_code(source_ids)},
         )
-        return frozenset(unconfirmed)
 
     @staticmethod
     async def _prune_confirmed_missing(
@@ -1131,8 +1160,7 @@ class SyncService:
                     )
                 )
             else:
+                # The admin gets one message per episode: a newer last_seen_at would make
+                # AdminAlertService send the alert again.
                 alert.details = alert_data.details
                 alert.occurrence_count += 1
-                # A newer last_seen_at makes AdminAlertService send the alert again.
-                if not alert_data.once_per_episode:
-                    alert.last_seen_at = now

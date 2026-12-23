@@ -10,6 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from terricon_events_bot.application.admin import AdminService, MissingConfirmation
+from terricon_events_bot.application.sync import missing_code
 from terricon_events_bot.domain.enums import (
     AIOperation,
     ClassificationStatus,
@@ -211,8 +212,9 @@ async def test_confirm_missing_moves_the_suspected_events_once(
 ) -> None:
     _, session_factory = admin_database
     service = AdminService(session_factory)
+    code = missing_code([10, 20, 30])
 
-    assert await service.confirm_missing(3) == MissingConfirmation(0, confirmed=False)
+    assert await service.confirm_missing(code) == MissingConfirmation(0, None, confirmed=False)
 
     async with session_factory() as session:
         async with session.begin():
@@ -221,10 +223,14 @@ async def test_confirm_missing_moves_the_suspected_events_once(
                 SyncState(id=1, suspected_missing_ids=[30, 20, 10], confirmed_missing_ids=[40, 20])
             )
 
-    for expected in (None, 2, 4):
-        assert await service.confirm_missing(expected) == MissingConfirmation(3, confirmed=False)
-    assert await service.confirm_missing(3) == MissingConfirmation(3, confirmed=True)
-    assert await service.confirm_missing(3) == MissingConfirmation(0, confirmed=False)
+    status = await service.status()
+    assert (status.suspected_missing, status.missing_code) == (3, code)
+    for expected in (None, "3", missing_code([10, 20, 31])):
+        assert await service.confirm_missing(expected) == MissingConfirmation(
+            3, code, confirmed=False
+        )
+    assert await service.confirm_missing(code) == MissingConfirmation(3, code, confirmed=True)
+    assert await service.confirm_missing(code) == MissingConfirmation(0, None, confirmed=False)
 
     async with session_factory() as session:
         async with session.begin():
@@ -265,7 +271,9 @@ async def test_confirm_missing_waits_for_a_running_sync_and_sees_its_set(
             assert state is not None
             state.suspected_missing_ids = grown
             await sync_session.flush()
-            confirmation = asyncio.create_task(AdminService(session_factory).confirm_missing(5))
+            confirmation = asyncio.create_task(
+                AdminService(session_factory).confirm_missing(missing_code(grown[:5]))
+            )
             await asyncio.wait_for(wait_until_blocked(), timeout=10)
     result = await asyncio.wait_for(confirmation, timeout=10)
 
@@ -277,4 +285,4 @@ async def test_confirm_missing_waits_for_a_running_sync_and_sees_its_set(
             state.suspected_missing_ids = []
             state.confirmed_missing_ids = []
     assert stored == (grown, [])
-    assert result == MissingConfirmation(20, confirmed=False)
+    assert result == MissingConfirmation(20, missing_code(grown), confirmed=False)
