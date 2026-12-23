@@ -504,14 +504,29 @@ class OutboxService:
         quiet = available_at > now
         if quiet:
             batch_key = f"quiet:{user_id}:{available_at.isoformat()}"
-            outbox = await session.scalar(
-                select(NotificationOutbox)
-                .where(
-                    NotificationOutbox.batch_key == batch_key,
-                    NotificationOutbox.status == DeliveryStatus.PENDING,
+            active = (
+                await session.scalars(
+                    select(NotificationOutbox)
+                    .where(
+                        or_(
+                            NotificationOutbox.batch_key == batch_key,
+                            NotificationOutbox.batch_key.startswith(f"{batch_key}:"),
+                        ),
+                        NotificationOutbox.status.in_(
+                            (
+                                DeliveryStatus.PENDING,
+                                DeliveryStatus.PROCESSING,
+                                DeliveryStatus.RETRY_WAIT,
+                            )
+                        ),
+                    )
+                    .with_for_update()
                 )
-                .with_for_update()
-            )
+            ).all()
+            outbox = next((item for item in active if item.status is DeliveryStatus.PENDING), None)
+            # A batch already being sent may be partly delivered: leave it alone.
+            if outbox is None and any(item.batch_key == batch_key for item in active):
+                batch_key = f"{batch_key}:{pending_ids[0]}"
         else:
             digest = hashlib.sha256(
                 ",".join(str(item) for item in pending_ids).encode()
@@ -647,6 +662,7 @@ class DeliveryWorker:
         self,
         session_factory: async_sessionmaker[AsyncSession],
         gateway: TelegramGateway,
+        quiet_hours: QuietHours,
         *,
         clock: Clock | None = None,
         lease: timedelta = _DEFAULT_LEASE,
@@ -655,6 +671,7 @@ class DeliveryWorker:
             raise ValueError("Delivery lease must be positive")
         self._session_factory = session_factory
         self._gateway = gateway
+        self._quiet_hours = quiet_hours
         self._clock = clock or SystemClock()
         self._lease = lease
 
@@ -676,6 +693,9 @@ class DeliveryWorker:
 
     async def _claim(self, limit: int) -> tuple[int, ...]:
         now = self._now()
+        # Retries and stale leases wait for the end of quiet hours too.
+        if self._quiet_hours.delivery_time(now) > now:
+            return ()
         stale_before = now - self._lease
         async with self._session_factory() as session:
             async with session.begin():

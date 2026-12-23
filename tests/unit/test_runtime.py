@@ -45,7 +45,6 @@ def test_scheduler_registers_all_runtime_jobs_without_starting_external_io() -> 
         "classification",
         "feedback_cleanup",
         "heartbeat",
-        "night_digest",
         "notifications",
         "sync",
     }

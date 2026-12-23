@@ -34,7 +34,7 @@ BACKUP_DIR=/var/backups/terricon-events-bot ./scripts/backup.sh
 ## Проверка восстановления
 
 Проверка поднимает изолированный временный PostgreSQL 17 на `tmpfs`, восстанавливает архив,
-проверяет точный Alembic revision `0014_mass_missing` и наличие не менее 26 публичных
+проверяет точный Alembic revision `0015_active_batch_key` и наличие не менее 26 публичных
 таблиц, затем всегда удаляет контейнер. Production database и её volume не изменяются.
 
 Последний архив из `BACKUP_DIR`:
@@ -188,6 +188,16 @@ Downgrade ничего не делает — подписки по умолча�
 ```bash
 EXPECTED_SCHEMA_REVISION=0013_default_subscriptions ./scripts/restore-smoke.sh "$backup_path"
 ```
+
+Миграция `0015_active_batch_key` оставляет `batch_key` уникальным только среди неотправленных
+пакетов (`pending`, `retry_wait`, `processing`). Backup перед ней проверяется по ревизии
+`0014_mass_missing`:
+
+```bash
+EXPECTED_SCHEMA_REVISION=0014_mass_missing ./scripts/restore-smoke.sh "$backup_path"
+```
+
+Её downgrade дописывает номер строки к повторяющимся ключам старых пакетов и ничего не удаляет.
 
 Синхронизация по умолчанию идёт раз в 2 часа, но значение из боевого `.env` важнее значения по
 умолчанию. При выкатке, после миграции и до пересоздания приложения (шаг 5), изменить в `.env`

@@ -50,6 +50,7 @@ def test_critical_indexes_are_declared() -> None:
         "ix_notification_outbox_pending_available",
         "ix_notification_outbox_claimable",
         "ix_notification_outbox_active_user_id",
+        "uq_notification_outbox_active_batch_key",
         "ix_notification_deliveries_outbox_id_status",
         "ix_notification_deliveries_unbundled_user_id_id",
         "ix_domain_changes_unmaterialized",
@@ -92,7 +93,7 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
     revisions = list(scripts.walk_revisions(base="base", head="heads"))
 
-    assert scripts.get_heads() == ["0014_mass_missing"]
+    assert scripts.get_heads() == ["0015_active_batch_key"]
     assert [revision.revision for revision in reversed(revisions)] == [
         "0001_core",
         "0002_sync_subscriptions",
@@ -108,6 +109,7 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
         "0012_hybrid_source",
         "0013_default_subscriptions",
         "0014_mass_missing",
+        "0015_active_batch_key",
     ]
 
 

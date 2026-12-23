@@ -77,9 +77,6 @@ class RuntimeJobs:
     async def notifications(self) -> None:
         await self._guarded("notifications", self._deliver_notifications)
 
-    async def night_digest(self) -> None:
-        await self._guarded("night_digest", self._deliver_notifications)
-
     async def _deliver_notifications(self) -> tuple[object, object]:
         materialized = await self._foundation.outbox_service.materialize()
         delivered = await self._foundation.delivery_worker.run_batch()
@@ -205,15 +202,6 @@ def build_scheduler(settings: Settings, jobs: RuntimeJobs) -> AsyncIOScheduler:
         seconds=_QUEUE_INTERVAL_SECONDS,
         next_run_time=now + timedelta(seconds=10),
         id="notifications",
-        **common,
-    )
-    scheduler.add_job(
-        jobs.night_digest,
-        "cron",
-        hour=settings.quiet_hours_end.hour,
-        minute=settings.quiet_hours_end.minute,
-        second=settings.quiet_hours_end.second,
-        id="night_digest",
         **common,
     )
     scheduler.add_job(

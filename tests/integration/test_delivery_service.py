@@ -51,6 +51,7 @@ from terricon_events_bot.localization import LocalizationCatalog
 pytestmark = pytest.mark.postgres
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ALMATY = ZoneInfo("Asia/Almaty")
+QUIET_HOURS = QuietHours(ALMATY, time(22), time(9))
 
 
 class FrozenClock:
@@ -122,7 +123,7 @@ def outbox_service(
     return OutboxService(
         session_factory,
         renderer,
-        QuietHours(ALMATY, time(22), time(9)),
+        QUIET_HOURS,
         clock=cast(Clock, clock),
     )
 
@@ -735,6 +736,168 @@ async def test_quiet_hours_merge_changes_and_deduplicate_event_in_one_batch(
     assert sorted(chunks[0]["delivery_ids"]) == sorted(item.id for item in deliveries)
 
 
+async def add_new_event_change(
+    session_factory: async_sessionmaker[AsyncSession], source_id: int, title: str
+) -> None:
+    event_id = await add_event(session_factory, source_id, title, datetime(2030, 1, 5, tzinfo=UTC))
+    await add_change(
+        session_factory,
+        event_id,
+        1,
+        NotificationType.NEW_EVENT,
+        new_categories=(CategorySlug.OTHER,),
+    )
+
+
+async def user_outboxes(
+    session_factory: async_sessionmaker[AsyncSession], user_id: int
+) -> list[NotificationOutbox]:
+    async with session_factory() as session:
+        return list(
+            (
+                await session.scalars(
+                    select(NotificationOutbox)
+                    .where(NotificationOutbox.user_id == user_id)
+                    .order_by(NotificationOutbox.id)
+                )
+            ).all()
+        )
+
+
+async def set_outbox_status(
+    session_factory: async_sessionmaker[AsyncSession], user_id: int, status: DeliveryStatus
+) -> None:
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(NotificationOutbox)
+                .where(NotificationOutbox.user_id == user_id)
+                .values(status=status)
+            )
+
+
+@pytest.mark.parametrize(
+    "status", [DeliveryStatus.BLOCKED, DeliveryStatus.FAILED, DeliveryStatus.SENT]
+)
+@pytest.mark.asyncio
+async def test_finished_night_batch_does_not_block_new_ones(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    status: DeliveryStatus,
+) -> None:
+    _, session_factory = delivery_database
+    first = await add_user(session_factory, 4100020, SubscriptionMode.ALL)
+    second = await add_user(session_factory, 4100021, SubscriptionMode.ALL)
+    service = outbox_service(session_factory, FrozenClock(datetime(2030, 1, 1, 18, tzinfo=UTC)))
+    await add_new_event_change(session_factory, 5100401, "Before")
+    await service.materialize()
+    await set_outbox_status(session_factory, first, status)
+    await add_new_event_change(session_factory, 5100402, "After")
+
+    result = await service.materialize()
+
+    old, new = await user_outboxes(session_factory, first)
+    (merged,) = await user_outboxes(session_factory, second)
+    assert result.outboxes == 1
+    assert old.status is status
+    assert new.status is DeliveryStatus.PENDING
+    assert new.batch_key == old.batch_key
+    assert "After" in new.payload["chunks"][0]["text"]
+    assert "Before" not in new.payload["chunks"][0]["text"]
+    assert "After" in merged.payload["chunks"][0]["text"]
+
+
+@pytest.mark.parametrize("status", [DeliveryStatus.RETRY_WAIT, DeliveryStatus.PROCESSING])
+@pytest.mark.asyncio
+async def test_night_batch_already_in_sending_gets_no_new_deliveries(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    status: DeliveryStatus,
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4100022, SubscriptionMode.ALL)
+    service = outbox_service(session_factory, FrozenClock(datetime(2030, 1, 1, 18, tzinfo=UTC)))
+    await add_new_event_change(session_factory, 5100411, "First")
+    await service.materialize()
+    await set_outbox_status(session_factory, user_id, status)
+    (before,) = await user_outboxes(session_factory, user_id)
+    await add_new_event_change(session_factory, 5100412, "Second")
+    second = await service.materialize()
+    await add_new_event_change(session_factory, 5100413, "Third")
+
+    third = await service.materialize()
+
+    old, new = await user_outboxes(session_factory, user_id)
+    assert (second.outboxes, third.outboxes) == (1, 0)
+    assert old.payload == before.payload
+    assert new.status is DeliveryStatus.PENDING
+    assert new.available_at == old.available_at
+    text_ = new.payload["chunks"][0]["text"]
+    assert "Second" in text_ and "Third" in text_ and "First" not in text_
+
+
+@pytest.mark.parametrize(
+    "status", [DeliveryStatus.PENDING, DeliveryStatus.RETRY_WAIT, DeliveryStatus.PROCESSING]
+)
+@pytest.mark.asyncio
+async def test_worker_claims_nothing_during_quiet_hours(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    status: DeliveryStatus,
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4100023, SubscriptionMode.ALL)
+    clock = FrozenClock(datetime(2030, 1, 1, 16, 59, tzinfo=UTC))  # 21:59 Almaty
+    await add_new_event_change(session_factory, 5100421, "Evening")
+    await outbox_service(session_factory, clock).materialize()
+    await set_outbox_status(session_factory, user_id, status)
+    gateway = FakeGateway()
+    worker = DeliveryWorker(session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock))
+
+    for night in (
+        datetime(2030, 1, 1, 17, tzinfo=UTC),  # 22:00 Almaty
+        datetime(2030, 1, 2, 3, 59, 59, tzinfo=UTC),  # 08:59:59 Almaty
+    ):
+        clock.current = night
+        assert (await worker.run_batch()).claimed == 0
+    (waiting,) = await user_outboxes(session_factory, user_id)
+    assert waiting.status is status
+    assert waiting.attempts == 0
+    assert gateway.calls == []
+
+    clock.current = datetime(2030, 1, 2, 4, tzinfo=UTC)  # 09:00 Almaty
+    assert (await worker.run_batch()).sent == 1
+
+
+class AdvancingGateway(FakeGateway):
+    def __init__(self, clock: FrozenClock) -> None:
+        super().__init__()
+        self.clock = clock
+
+    async def send_message(
+        self, telegram_id: int, message: str, buttons: Sequence[EventButton] = ()
+    ) -> int:
+        self.clock.advance(timedelta(minutes=2))
+        return await super().send_message(telegram_id, message, buttons)
+
+
+@pytest.mark.asyncio
+async def test_batch_started_before_quiet_hours_is_sent_to_the_end(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4100024, SubscriptionMode.ALL)
+    clock = FrozenClock(datetime(2030, 1, 1, 16, 59, tzinfo=UTC))  # 21:59 Almaty
+    for offset, letter in enumerate(("A", "B")):
+        await add_new_event_change(session_factory, 5100431 + offset, letter * 60)
+    await outbox_service(session_factory, clock, text_limit=130).materialize()
+    gateway = AdvancingGateway(clock)
+
+    result = await DeliveryWorker(
+        session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock)
+    ).run_batch()
+
+    assert result.sent == 1
+    assert len(gateway.calls) == 2
+
+
 @pytest.mark.asyncio
 async def test_worker_resumes_after_transient_failure_without_resending_acked_chunk(
     delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
@@ -760,7 +923,7 @@ async def test_worker_resumes_after_transient_failure_without_resending_acked_ch
         )
     await outbox_service(session_factory, clock, text_limit=90).materialize()
     gateway = FakeGateway([101, TelegramSendError("network", transient=True), 102])
-    worker = DeliveryWorker(session_factory, gateway, clock=cast(Clock, clock))
+    worker = DeliveryWorker(session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock))
 
     first = await worker.run_batch()
     clock.advance(timedelta(minutes=1))
@@ -836,6 +999,7 @@ async def test_forbidden_deactivates_user_and_closes_all_pending_delivery(
     worker = DeliveryWorker(
         session_factory,
         FakeGateway([TelegramSendError("forbidden", blocked=True)]),
+        QUIET_HOURS,
         clock=cast(Clock, clock),
     )
 
@@ -879,7 +1043,7 @@ async def test_permanent_error_is_failed_once_and_never_retried(
     )
     await outbox_service(session_factory, clock).materialize()
     gateway = FakeGateway([TelegramSendError("bad_request")])
-    worker = DeliveryWorker(session_factory, gateway, clock=cast(Clock, clock))
+    worker = DeliveryWorker(session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock))
 
     first = await worker.run_batch()
     clock.advance(timedelta(days=1))
@@ -935,7 +1099,7 @@ async def test_incomplete_payload_fails_all_unrepresented_deliveries(
             }
 
     result = await DeliveryWorker(
-        session_factory, FakeGateway(), clock=cast(Clock, clock)
+        session_factory, FakeGateway(), QUIET_HOURS, clock=cast(Clock, clock)
     ).run_batch()
 
     async with session_factory() as session:
@@ -984,8 +1148,8 @@ async def test_concurrent_workers_claim_each_outbox_once(
     await service.materialize()
     gateway = SlowGateway()
     workers = (
-        DeliveryWorker(session_factory, gateway, clock=cast(Clock, clock)),
-        DeliveryWorker(session_factory, gateway, clock=cast(Clock, clock)),
+        DeliveryWorker(session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock)),
+        DeliveryWorker(session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock)),
     )
 
     results = await asyncio.gather(*(worker.run_batch(limit=1) for worker in workers))
@@ -1032,7 +1196,7 @@ async def test_stale_processing_lease_is_recovered_after_restart(
             )
 
     result = await DeliveryWorker(
-        session_factory, FakeGateway(), clock=cast(Clock, clock)
+        session_factory, FakeGateway(), QUIET_HOURS, clock=cast(Clock, clock)
     ).run_batch()
 
     assert result.sent == 1

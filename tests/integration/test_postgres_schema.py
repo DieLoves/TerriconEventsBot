@@ -57,6 +57,7 @@ async def test_migrations_create_all_tables_and_critical_indexes(
         assert {"ix_events_starts_at", "ix_events_available_starts_at"} <= event_indexes
         assert "ix_notification_outbox_pending_available" in outbox_indexes
         assert "ix_notification_outbox_claimable" in outbox_indexes
+        assert "uq_notification_outbox_active_batch_key" in outbox_indexes
         assert "ix_domain_changes_unmaterialized" in change_indexes
         assert "ix_broadcast_deliveries_claimable" in broadcast_delivery_indexes
         assert "ix_broadcast_deliveries_active_user_id" in broadcast_delivery_indexes
@@ -366,4 +367,56 @@ async def test_postgresql_enums_round_trip_as_domain_enum_members(
         assert event.event_format is EventFormat.HYBRID
         assert event.state is EventState.ACTIVE
     finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_batch_key_is_unique_only_among_active_outboxes(
+    migrated_database_url: str,
+    alembic_runner: Callable[..., None],
+) -> None:
+    engine = create_async_engine(migrated_database_url)
+    insert = text(
+        "INSERT INTO notification_outbox (user_id, batch_id, batch_key, status, payload) "
+        "VALUES (:user_id, gen_random_uuid(), 'quiet:key', "
+        "CAST(:status AS delivery_status), '{}')"
+    )
+    try:
+        async with engine.begin() as connection:
+            user_id = await connection.scalar(
+                text("INSERT INTO users (telegram_id) VALUES (4000001) RETURNING id")
+            )
+            for status in ("blocked", "failed", "sent", "sent", "pending"):
+                await connection.execute(insert, {"user_id": user_id, "status": status})
+        for status in ("pending", "retry_wait", "processing"):
+            async with engine.connect() as connection:
+                transaction = await connection.begin()
+                with pytest.raises(IntegrityError):
+                    await connection.execute(insert, {"user_id": user_id, "status": status})
+                await transaction.rollback()
+        await engine.dispose()
+
+        # The accumulated repeats must not stop the downgrade to the plain UNIQUE.
+        await asyncio.to_thread(alembic_runner, command.downgrade, "0014_mass_missing")
+        engine = create_async_engine(migrated_database_url)
+        async with engine.connect() as connection:
+            rows = (
+                await connection.execute(
+                    text(
+                        "SELECT status::text, batch_key FROM notification_outbox "
+                        "WHERE user_id = :user_id"
+                    ),
+                    {"user_id": user_id},
+                )
+            ).all()
+        assert len(rows) == 5
+        assert len({key for _, key in rows}) == 5
+        # The batch still waiting to be sent keeps the key the old code looks up.
+        assert [status for status, key in rows if key == "quiet:key"] == ["pending"]
+    finally:
+        await engine.dispose()
+        await asyncio.to_thread(alembic_runner, command.upgrade, "head")
+        engine = create_async_engine(migrated_database_url)
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM users WHERE telegram_id = 4000001"))
         await engine.dispose()
