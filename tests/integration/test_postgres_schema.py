@@ -528,3 +528,34 @@ async def test_skipped_status_migration_downgrades_and_upgrades_again(
     # The previous version must neither send skipped notifications nor report them as failed.
     assert stored == [(status, status) for status in (*statuses, "sent")]
     assert await schema() == before
+
+
+@pytest.mark.asyncio
+async def test_broadcast_locale_migration_keeps_the_user_locale_type(
+    migrated_database_url: str,
+    alembic_runner: Callable[..., None],
+) -> None:
+    async def schema() -> tuple[list[tuple[str, str]], list[str]]:
+        engine = create_async_engine(migrated_database_url)
+        try:
+            async with engine.connect() as connection:
+                columns = await connection.execute(
+                    text(
+                        "SELECT udt_name, is_nullable FROM information_schema.columns "
+                        "WHERE table_name = 'broadcast_deliveries' AND column_name = 'locale'"
+                    )
+                )
+                labels = await connection.scalars(
+                    text("SELECT unnest(enum_range(NULL::locale))::text")
+                )
+                return [(name, nullable) for name, nullable in columns], list(labels)
+        finally:
+            await engine.dispose()
+
+    assert await schema() == ([("locale", "YES")], ["ru", "kz"])
+    try:
+        await asyncio.to_thread(alembic_runner, command.downgrade, "0016_skipped_delivery")
+        assert await schema() == ([], ["ru", "kz"])
+    finally:
+        await asyncio.to_thread(alembic_runner, command.upgrade, "head")
+    assert await schema() == ([("locale", "YES")], ["ru", "kz"])

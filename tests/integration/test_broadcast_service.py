@@ -126,6 +126,19 @@ async def add_user(
             return user.id
 
 
+async def switch_language(
+    session_factory: async_sessionmaker[AsyncSession], user_id: int, locale: Locale
+) -> None:
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(update(User).where(User.id == user_id).values(locale=locale))
+
+
+async def stored_locale(session_factory: async_sessionmaker[AsyncSession]) -> Locale | None:
+    async with session_factory() as session:
+        return await session.scalar(select(BroadcastDelivery.locale))
+
+
 @pytest.mark.asyncio
 async def test_broadcast_materializes_localized_audience_and_concurrent_workers(
     broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
@@ -388,3 +401,105 @@ async def test_single_locale_broadcast_keeps_confirmed_audience_language(
 
     assert result.sent == 1
     assert gateway.calls == [("text", 7_200_007, "RU audience")]
+    assert await stored_locale(session_factory) is Locale.RU
+
+
+_RU_PARTS = ("Ж" * 4000, "Ю" * 1000)
+_KZ_PARTS = ("Қ" * 700,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parts_before_failure", [0, 1])
+async def test_language_switch_between_retries_keeps_the_text_of_the_first_attempt(
+    broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    parts_before_failure: int,
+) -> None:
+    _, session_factory = broadcast_database
+    user_id = await add_user(session_factory, 7_200_008, Locale.RU)
+    clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
+    service = BroadcastService(session_factory, clock=cast(Clock, clock))
+    draft = await service.create_draft(9_000_023, BroadcastAudience.BOTH)
+    await service.set_body(draft.broadcast_id, Locale.RU, "".join(_RU_PARTS))
+    await service.set_body(draft.broadcast_id, Locale.KZ, "".join(_KZ_PARTS))
+    await service.confirm(draft.broadcast_id)
+    failing = FakeGateway(
+        [*range(11, 11 + parts_before_failure), TelegramSendError("network", transient=True)]
+    )
+    await BroadcastWorker(
+        session_factory, cast(BroadcastGateway, failing), clock=cast(Clock, clock)
+    ).run_batch()
+    await switch_language(session_factory, user_id, Locale.KZ)
+    clock.current += timedelta(minutes=10)
+    gateway = FakeGateway()
+
+    result = await BroadcastWorker(
+        session_factory, cast(BroadcastGateway, gateway), clock=cast(Clock, clock)
+    ).run_batch()
+
+    assert result.sent == 1
+    assert [value for _, _, value in gateway.calls] == list(_RU_PARTS[parts_before_failure:])
+    assert await stored_locale(session_factory) is Locale.RU
+
+
+@pytest.mark.asyncio
+async def test_broadcast_language_is_chosen_at_the_first_claim_not_at_confirmation(
+    broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = broadcast_database
+    user_id = await add_user(session_factory, 7_200_009, Locale.RU)
+    clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
+    service = BroadcastService(session_factory, clock=cast(Clock, clock))
+    draft = await service.create_draft(9_000_024, BroadcastAudience.BOTH)
+    await service.set_body(draft.broadcast_id, Locale.RU, "RU body")
+    await service.set_body(draft.broadcast_id, Locale.KZ, "KZ body")
+    await service.confirm(draft.broadcast_id)
+    assert await stored_locale(session_factory) is None
+    await switch_language(session_factory, user_id, Locale.KZ)
+    gateway = FakeGateway()
+
+    await BroadcastWorker(
+        session_factory, cast(BroadcastGateway, gateway), clock=cast(Clock, clock)
+    ).run_batch()
+
+    assert gateway.calls == [("text", 7_200_009, "KZ body")]
+    assert await stored_locale(session_factory) is Locale.KZ
+
+
+@pytest.mark.asyncio
+async def test_delivery_started_before_the_upgrade_takes_the_current_language_once(
+    broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = broadcast_database
+    user_id = await add_user(session_factory, 7_200_010, Locale.KZ)
+    clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
+    service = BroadcastService(session_factory, clock=cast(Clock, clock))
+    draft = await service.create_draft(9_000_025, BroadcastAudience.BOTH)
+    await service.set_body(draft.broadcast_id, Locale.RU, "".join(_RU_PARTS))
+    await service.set_body(draft.broadcast_id, Locale.KZ, "Қ" * 5000)
+    await service.confirm(draft.broadcast_id)
+    # The previous version left a half-sent delivery without a stored language.
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(BroadcastDelivery).values(
+                    status=DeliveryStatus.RETRY_WAIT,
+                    attempts=1,
+                    telegram_message_ids=[11],
+                    next_attempt_at=clock.current,
+                )
+            )
+    failing = FakeGateway([TelegramSendError("network", transient=True)])
+    await BroadcastWorker(
+        session_factory, cast(BroadcastGateway, failing), clock=cast(Clock, clock)
+    ).run_batch()
+    await switch_language(session_factory, user_id, Locale.RU)
+    clock.current += timedelta(minutes=10)
+    gateway = FakeGateway()
+
+    result = await BroadcastWorker(
+        session_factory, cast(BroadcastGateway, gateway), clock=cast(Clock, clock)
+    ).run_batch()
+
+    assert result.sent == 1
+    assert [value for _, _, value in gateway.calls] == ["Қ" * 1000]
+    assert await stored_locale(session_factory) is Locale.KZ

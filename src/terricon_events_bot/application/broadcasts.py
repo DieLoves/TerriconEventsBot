@@ -402,40 +402,41 @@ class BroadcastWorker:
         stale = now - self._lease
         async with self._session_factory() as session:
             async with session.begin():
-                rows = list(
-                    (
-                        await session.scalars(
-                            select(BroadcastDelivery)
-                            .join(Broadcast, Broadcast.id == BroadcastDelivery.broadcast_id)
-                            .where(
-                                Broadcast.status.in_(
-                                    (BroadcastStatus.READY, BroadcastStatus.RUNNING)
-                                ),
-                                or_(
-                                    and_(
-                                        BroadcastDelivery.status.in_(
-                                            (DeliveryStatus.PENDING, DeliveryStatus.RETRY_WAIT)
-                                        ),
-                                        or_(
-                                            BroadcastDelivery.next_attempt_at.is_(None),
-                                            BroadcastDelivery.next_attempt_at <= now,
-                                        ),
+                claimed = (
+                    await session.execute(
+                        select(BroadcastDelivery, Broadcast.audience, User.locale)
+                        .join(Broadcast, Broadcast.id == BroadcastDelivery.broadcast_id)
+                        .join(User, User.id == BroadcastDelivery.user_id)
+                        .where(
+                            Broadcast.status.in_((BroadcastStatus.READY, BroadcastStatus.RUNNING)),
+                            or_(
+                                and_(
+                                    BroadcastDelivery.status.in_(
+                                        (DeliveryStatus.PENDING, DeliveryStatus.RETRY_WAIT)
                                     ),
-                                    and_(
-                                        BroadcastDelivery.status == DeliveryStatus.PROCESSING,
-                                        or_(
-                                            BroadcastDelivery.locked_at.is_(None),
-                                            BroadcastDelivery.locked_at <= stale,
-                                        ),
+                                    or_(
+                                        BroadcastDelivery.next_attempt_at.is_(None),
+                                        BroadcastDelivery.next_attempt_at <= now,
                                     ),
                                 ),
-                            )
-                            .order_by(BroadcastDelivery.id)
-                            .limit(limit)
-                            .with_for_update(of=BroadcastDelivery, skip_locked=True)
+                                and_(
+                                    BroadcastDelivery.status == DeliveryStatus.PROCESSING,
+                                    or_(
+                                        BroadcastDelivery.locked_at.is_(None),
+                                        BroadcastDelivery.locked_at <= stale,
+                                    ),
+                                ),
+                            ),
                         )
-                    ).all()
-                )
+                        .order_by(BroadcastDelivery.id)
+                        .limit(limit)
+                        .with_for_update(of=BroadcastDelivery, skip_locked=True)
+                    )
+                ).all()
+                rows = [delivery for delivery, _, _ in claimed]
+                for delivery, audience, user_locale in claimed:
+                    if delivery.locale is None:
+                        delivery.locale = self._delivery_locale(audience, user_locale)
                 broadcast_ids = {row.broadcast_id for row in rows}
                 for row in rows:
                     row.status = DeliveryStatus.PROCESSING
@@ -451,6 +452,15 @@ class BroadcastWorker:
                         .values(status=BroadcastStatus.RUNNING, started_at=now)
                     )
                 return tuple(row.id for row in rows)
+
+    @staticmethod
+    def _delivery_locale(audience: BroadcastAudience, user_locale: Locale) -> Locale:
+        # A single-language broadcast has no other text, even if the recipient has switched.
+        if audience is BroadcastAudience.RU:
+            return Locale.RU
+        if audience is BroadcastAudience.KZ:
+            return Locale.KZ
+        return user_locale
 
     async def _deliver(self, delivery_id: int) -> str:
         async with self._session_factory() as session:
@@ -470,17 +480,10 @@ class BroadcastWorker:
             if not user.is_active or not user.access_granted:
                 await self._block(delivery_id, user.id, "inactive_user")
                 return "blocked"
-            body_locale = (
-                user.locale
-                if broadcast.audience is BroadcastAudience.BOTH
-                else Locale.RU
-                if broadcast.audience is BroadcastAudience.RU
-                else Locale.KZ
-            )
             body = await session.scalar(
                 select(BroadcastLocalization.body).where(
                     BroadcastLocalization.broadcast_id == broadcast.id,
-                    BroadcastLocalization.locale == body_locale,
+                    BroadcastLocalization.locale == delivery.locale,
                 )
             )
             if body is None:
