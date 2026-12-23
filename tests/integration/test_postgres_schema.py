@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from alembic import command
@@ -559,3 +559,73 @@ async def test_broadcast_locale_migration_keeps_the_user_locale_type(
     finally:
         await asyncio.to_thread(alembic_runner, command.upgrade, "head")
     assert await schema() == ([("locale", "YES")], ["ru", "kz"])
+
+
+@pytest.mark.asyncio
+async def test_hidden_at_migration_backfills_already_hidden_events(
+    migrated_database_url: str,
+    alembic_runner: Callable[..., None],
+) -> None:
+    updated_at = datetime(2030, 1, 5, tzinfo=UTC)
+    cancelled_at = datetime(2030, 1, 3, tzinfo=UTC)
+    await asyncio.to_thread(alembic_runner, command.downgrade, "0017_broadcast_locale")
+    engine = create_async_engine(migrated_database_url)
+    try:
+        async with engine.begin() as connection:
+            ids = {}
+            for source_id, state in ((2000021, "hidden"), (2000022, "hidden"), (2000023, "active")):
+                ids[source_id] = await connection.scalar(
+                    text(
+                        "INSERT INTO events (source_id, source_theme, starts_at, state, "
+                        "updated_at) VALUES (:source_id, 'it', :updated_at, "
+                        "CAST(:state AS event_state), :updated_at) RETURNING id"
+                    ),
+                    {"source_id": source_id, "state": state, "updated_at": updated_at},
+                )
+            changes = (
+                (2000021, 1, "cancellation", cancelled_at - timedelta(days=1)),
+                (2000021, 2, "cancellation", cancelled_at),
+                (2000021, 3, "important_change", cancelled_at + timedelta(days=1)),
+                (2000022, 1, "important_change", cancelled_at),
+                (2000023, 1, "cancellation", cancelled_at),
+            )
+            for source_id, revision, kind, created_at in changes:
+                await connection.execute(
+                    text(
+                        "INSERT INTO domain_changes "
+                        "(event_id, event_revision, notification_type, created_at) VALUES "
+                        "(:event_id, :revision, CAST(:kind AS notification_type), :created_at)"
+                    ),
+                    {
+                        "event_id": ids[source_id],
+                        "revision": revision,
+                        "kind": kind,
+                        "created_at": created_at,
+                    },
+                )
+        await engine.dispose()
+
+        await asyncio.to_thread(alembic_runner, command.upgrade, "head")
+
+        engine = create_async_engine(migrated_database_url)
+        async with engine.connect() as connection:
+            rows = await connection.execute(
+                text(
+                    "SELECT source_id, hidden_at, updated_at FROM events "
+                    "WHERE source_id BETWEEN 2000021 AND 2000023 ORDER BY source_id"
+                )
+            )
+            assert [tuple(row) for row in rows] == [
+                (2000021, cancelled_at, updated_at),
+                (2000022, updated_at, updated_at),
+                (2000023, None, updated_at),
+            ]
+    finally:
+        await engine.dispose()
+        await asyncio.to_thread(alembic_runner, command.upgrade, "head")
+        engine = create_async_engine(migrated_database_url)
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("DELETE FROM events WHERE source_id BETWEEN 2000021 AND 2000023")
+            )
+        await engine.dispose()

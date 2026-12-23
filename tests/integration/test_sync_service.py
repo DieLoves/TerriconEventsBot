@@ -470,6 +470,8 @@ async def test_two_complete_missing_cycles_hide_event_and_recovery_restores_it(
             hidden_event.state,
             hidden_event.revision,
         )
+        hidden_at = hidden_event.hidden_at
+        hidden_seen_at = hidden_event.last_seen_at
 
     for locale in Locale:
         event = source_event(locale, SourceTheme.IT)
@@ -491,6 +493,9 @@ async def test_two_complete_missing_cycles_hide_event_and_recovery_restores_it(
     assert first_state == (1, True, 1)
     assert second.hidden_events == 1
     assert hidden_state == (2, False, EventState.HIDDEN, 2)
+    # The time of the hiding cycle, not of the last cycle that still listed the event.
+    assert hidden_at is not None and hidden_at > hidden_seen_at
+    assert restored.hidden_at is None
     assert recovery.updated_events == 1
     assert restored.missing_streak == 0
     assert restored.is_available and restored.state is EventState.ACTIVE

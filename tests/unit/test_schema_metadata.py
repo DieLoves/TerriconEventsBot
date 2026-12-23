@@ -93,7 +93,7 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
     revisions = list(scripts.walk_revisions(base="base", head="heads"))
 
-    assert scripts.get_heads() == ["0017_broadcast_locale"]
+    assert scripts.get_heads() == ["0018_hidden_at"]
     assert [revision.revision for revision in reversed(revisions)] == [
         "0001_core",
         "0002_sync_subscriptions",
@@ -112,6 +112,7 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
         "0015_active_batch_key",
         "0016_skipped_delivery",
         "0017_broadcast_locale",
+        "0018_hidden_at",
     ]
 
 

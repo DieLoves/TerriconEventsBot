@@ -768,6 +768,7 @@ class SyncService:
                 material_changed = True
                 event.is_available = True
                 event.state = EventState.ACTIVE
+                event.hidden_at = None
             event.missing_streak = 0
             event.last_seen_at = now
 
@@ -905,6 +906,7 @@ class SyncService:
             old_important = self._important_snapshot(event, old_localization_data)
             event.is_available = False
             event.state = EventState.HIDDEN
+            event.hidden_at = now
             event.revision += 1
             new_important = self._important_snapshot(event, old_localization_data)
             event.important_hash = important_hash(new_important)

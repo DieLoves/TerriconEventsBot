@@ -23,7 +23,7 @@ from terricon_events_bot.infrastructure.models import (
 
 T = TypeVar("T")
 APP_HEARTBEAT_NAME = "terricon-events-bot"
-SCHEMA_REVISION = "0017_broadcast_locale"
+SCHEMA_REVISION = "0018_hidden_at"
 _PROLONGED_QUEUE_AGE = timedelta(hours=1)
 _ALERT_HINTS = {
     MASS_MISSING_ALERT: (

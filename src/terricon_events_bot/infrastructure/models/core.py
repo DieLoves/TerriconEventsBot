@@ -130,6 +130,7 @@ class Event(Base):
         default=EventState.ACTIVE,
         server_default="active",
     )
+    hidden_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     is_available: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default="true"
     )
