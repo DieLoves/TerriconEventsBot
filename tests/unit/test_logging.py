@@ -1,7 +1,30 @@
 import json
 import logging
+from collections.abc import Iterator
 
-from terricon_events_bot.infrastructure.logging import JsonFormatter, Redactor
+import pytest
+
+from terricon_events_bot.infrastructure.logging import (
+    JsonFormatter,
+    Redactor,
+    configure_logging,
+)
+
+
+@pytest.fixture
+def restored_logging() -> Iterator[None]:
+    loggers = [logging.getLogger(name) for name in (None, "apscheduler", "httpx")]
+    handlers = loggers[0].handlers[:]
+    levels = [logger.level for logger in loggers]
+    for logger in loggers:
+        # Alembic's fileConfig in the integration tests disables existing loggers.
+        logger.disabled = False
+    try:
+        yield
+    finally:
+        loggers[0].handlers[:] = handlers
+        for logger, level in zip(loggers, levels, strict=True):
+            logger.setLevel(level)
 
 
 class ExternalValue:
@@ -163,3 +186,27 @@ def test_debug_logging_does_not_expose_groq_request_content(capsys: object) -> N
         root.handlers[:] = previous_handlers
         root.setLevel(previous_level)
         sdk_logger.setLevel(previous_sdk_level)
+
+
+@pytest.mark.parametrize("name", ["apscheduler.executors.default", "httpx"])
+@pytest.mark.usefixtures("restored_logging")
+def test_noisy_libraries_log_only_warnings(name: str, capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("INFO")
+
+    logging.getLogger(name).info("routine line")
+    logging.getLogger(name).warning("something is wrong")
+    logging.getLogger("terricon_events_bot").info("application line")
+
+    captured = capsys.readouterr().err
+    assert "routine line" not in captured
+    assert "something is wrong" in captured
+    assert "application line" in captured
+
+
+@pytest.mark.usefixtures("restored_logging")
+def test_noisy_libraries_respect_a_stricter_level(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging("ERROR")
+
+    logging.getLogger("httpx").warning("below the configured level")
+
+    assert "below the configured level" not in capsys.readouterr().err

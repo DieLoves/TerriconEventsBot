@@ -32,6 +32,8 @@ def run_alembic(url: str, operation: Callable[..., Any], *args: object) -> None:
 def migrated_database_url() -> Iterator[str]:
     url = os.environ.get("TEST_DATABASE_URL")
     if not url:
+        if os.environ.get("CI"):
+            pytest.fail("TEST_DATABASE_URL must be configured in CI")
         pytest.skip("TEST_DATABASE_URL is not configured")
 
     run_alembic(url, command.downgrade, "base")

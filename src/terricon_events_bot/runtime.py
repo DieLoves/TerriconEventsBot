@@ -46,11 +46,14 @@ class RuntimeJobs:
         operations: OperationsService,
         alerts: AdminAlertService,
         runtime_alerts: RuntimeFailureAlertService,
+        *,
+        heartbeat_file: Path | None = None,
     ) -> None:
         self._foundation = foundation
         self._operations = operations
         self._alerts = alerts
         self._runtime_alerts = runtime_alerts
+        self._heartbeat_file = heartbeat_file
         self._active: set[asyncio.Task[Any]] = set()
         self._startup_sync_pending = True
 
@@ -100,12 +103,16 @@ class RuntimeJobs:
         )
 
     async def heartbeat(self) -> None:
-        await self._guarded(
-            "heartbeat",
-            lambda: self._operations.heartbeat(
-                details={"access_mode": self._foundation.settings.access_mode.value}
-            ),
+        await self._guarded("heartbeat", self._write_heartbeat)
+
+    async def _write_heartbeat(self) -> None:
+        await self._operations.heartbeat(
+            details={"access_mode": self._foundation.settings.access_mode.value}
         )
+        # The container healthcheck reads only the age of this file, so it must stay
+        # stale whenever the database write above did not commit.
+        if self._heartbeat_file is not None:
+            self._heartbeat_file.touch()
 
     async def admin_alerts(self) -> None:
         await self._guarded(
@@ -264,7 +271,13 @@ async def run_bot(settings: Settings, project_root: Path) -> None:
         await foundation.user_service.reconcile_access()
         await publish_user_commands(foundation.bot, foundation.localizations)
         await operations.heartbeat(details={"state": "starting"})
-        jobs = RuntimeJobs(foundation, operations, alerts, runtime_alerts)
+        jobs = RuntimeJobs(
+            foundation,
+            operations,
+            alerts,
+            runtime_alerts,
+            heartbeat_file=_heartbeat_file(),
+        )
         scheduler = build_scheduler(settings, jobs)
         scheduler.start()
         _LOGGER.info("Bot polling started", extra={"access_mode": settings.access_mode.value})
@@ -390,6 +403,11 @@ def _project_root() -> Path:
     if not (root / "locales").is_dir():
         raise RuntimeError("PROJECT_ROOT must contain locales/")
     return root
+
+
+def _heartbeat_file() -> Path | None:
+    configured = os.environ.get("HEARTBEAT_FILE")
+    return Path(configured) if configured else None
 
 
 def _package_version() -> str:

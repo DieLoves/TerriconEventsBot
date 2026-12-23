@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
+from time import monotonic
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
@@ -148,6 +149,7 @@ class SyncService:
         self._fallback_alert_after = fallback_alert_after
 
     async def run(self, trigger: SyncTrigger) -> SyncResult:
+        started = monotonic()
         cycle = await self._fetch_cycle()
         now = self._normalized_now()
         sync_run_id = await self._create_run_audit(trigger, cycle, now)
@@ -155,7 +157,6 @@ class SyncService:
             async with self._session_factory() as session:
                 async with session.begin():
                     result = await self._persist_cycle(session, sync_run_id, cycle, now)
-            return result
         except Exception as error:
             self._logger.exception(
                 "Sync database transaction failed",
@@ -169,6 +170,22 @@ class SyncService:
                     extra={"error_code": "audit_persist_failed", "sync_run_id": sync_run_id},
                 )
             raise
+        self._logger.info(
+            "Sync completed",
+            extra={
+                "sync_run_id": sync_run_id,
+                "trigger": trigger.value,
+                "source": cycle.source.value,
+                "status": result.status.value,
+                "records_seen": result.records_seen,
+                # "created" is a reserved LogRecord attribute.
+                "created_events": result.created_events,
+                "updated_events": result.updated_events,
+                "hidden_events": result.hidden_events,
+                "duration_seconds": round(monotonic() - started, 1),
+            },
+        )
+        return result
 
     async def _fetch_cycle(self) -> _Cycle:
         """eventsByStage is primary; getAllEvents replaces it for the whole cycle."""

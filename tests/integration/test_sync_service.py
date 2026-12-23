@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -979,3 +980,30 @@ async def test_filling_event_type_of_existing_events_is_not_a_change(
     assert result.updated_events == 0
     assert {event.event_type for event in events} == {"lecture", "edu", "mitup"}
     assert all(event.revision == 1 for event in events)
+
+
+@pytest.mark.asyncio
+async def test_each_cycle_leaves_one_summary_line(
+    sync_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = sync_database
+    records: list[logging.LogRecord] = []
+    handler = logging.Handler()
+    handler.emit = records.append  # type: ignore[method-assign]
+    logger = logging.Logger("sync-test")
+    logger.addHandler(handler)
+    source = FakeSource(full_payloads(), stage=True)
+    service = SyncService(session_factory, source, clock=MutableClock(), logger=logger)
+
+    await service.run(SyncTrigger.STARTUP)
+
+    assert [record.getMessage() for record in records] == ["Sync completed"]
+    summary = records[0].__dict__
+    assert summary["trigger"] == "startup"
+    assert summary["source"] == "stage"
+    assert summary["status"] == "succeeded"
+    assert summary["created_events"] == 3
+    assert summary["updated_events"] == 0
+    assert summary["hidden_events"] == 0
+    assert summary["records_seen"] == 6
+    assert summary["duration_seconds"] >= 0
