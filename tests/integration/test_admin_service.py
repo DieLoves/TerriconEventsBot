@@ -22,6 +22,7 @@ from terricon_events_bot.infrastructure.models import (
     Event,
     EventClassification,
     SyncEndpointState,
+    SyncState,
     User,
 )
 
@@ -201,3 +202,31 @@ async def test_admin_status_exposes_each_sync_endpoint(
     assert failed.locale is Locale.KZ
     assert failed.source_theme is SourceTheme.BUSINESS
     assert failed.consecutive_failures == 2
+
+
+@pytest.mark.asyncio
+async def test_confirm_missing_moves_the_suspected_events_once(
+    admin_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = admin_database
+    service = AdminService(session_factory)
+
+    assert await service.confirm_missing() == 0
+
+    async with session_factory() as session:
+        async with session.begin():
+            # The migrated database already has the singleton row.
+            await session.merge(
+                SyncState(id=1, suspected_missing_ids=[30, 20, 10], confirmed_missing_ids=[40, 20])
+            )
+
+    assert await service.confirm_missing() == 3
+    assert await service.confirm_missing() == 0
+
+    async with session_factory() as session:
+        async with session.begin():
+            state = await session.get(SyncState, 1)
+            assert state is not None
+            moved = (state.suspected_missing_ids, state.confirmed_missing_ids)
+            state.confirmed_missing_ids = []
+    assert moved == ([], [10, 20, 30, 40])

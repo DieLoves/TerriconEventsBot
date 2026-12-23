@@ -63,6 +63,7 @@ def build_application(
     feedback: Mock,
     broadcasts: Mock,
     gateway: Mock,
+    admin: Mock | None = None,
     is_admin: bool = True,
     fallback: Router | None = None,
 ) -> tuple[Dispatcher, Mock, Mock]:
@@ -80,7 +81,7 @@ def build_application(
     root.include_router(
         build_admin_router(
             AdminTelegramController(
-                cast(Any, Mock()),
+                cast(Any, admin or Mock()),
                 cast(FeedbackService, feedback),
                 cast(BroadcastService, broadcasts),
                 cast(Any, Mock()),
@@ -314,6 +315,7 @@ def sent_texts(session: FakeTelegramSession) -> list[str]:
         "/status",
         "/stats",
         "/sync",
+        "/confirm_missing",
         "/reclassify 1",
         "/tickets",
         "/block 7",
@@ -333,6 +335,47 @@ async def test_admin_command_is_refused_in_a_foreign_chat(tmp_path: Path, comman
     assert sent_texts(session) == [WRONG_CHAT_TEXT]
     assert feedback.method_calls == []
     assert broadcasts.method_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [(12, "Подтверждено событий: 12."), (0, "Подтверждать нечего")],
+)
+async def test_confirm_missing_reports_the_number_of_events(
+    tmp_path: Path, count: int, expected: str
+) -> None:
+    feedback, broadcasts, gateway = admin_mocks(pending_ticket=None, draft=None)
+    admin = Mock(spec=AdminService)
+    admin.confirm_missing = AsyncMock(return_value=count)
+    dispatcher, _, _ = build_application(
+        tmp_path, feedback=feedback, broadcasts=broadcasts, gateway=gateway, admin=admin
+    )
+
+    session = await feed_text(dispatcher, "/confirm_missing", chat_id=ADMIN_CHAT_ID)
+
+    (text,) = sent_texts(session)
+    assert text.startswith(expected)
+    admin.confirm_missing.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_confirm_missing_is_refused_for_a_regular_user(tmp_path: Path) -> None:
+    feedback, broadcasts, gateway = admin_mocks(pending_ticket=None, draft=None)
+    admin = Mock(spec=AdminService)
+    admin.confirm_missing = AsyncMock()
+    dispatcher, _, _ = build_application(
+        tmp_path,
+        feedback=feedback,
+        broadcasts=broadcasts,
+        gateway=gateway,
+        admin=admin,
+        is_admin=False,
+    )
+
+    await feed_text(dispatcher, "/confirm_missing")
+
+    admin.confirm_missing.assert_not_awaited()
 
 
 @pytest.mark.asyncio

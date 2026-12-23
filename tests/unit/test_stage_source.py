@@ -164,6 +164,39 @@ async def test_fetch_stage_rejects_a_list_shaped_response_and_needs_a_url() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["eventsNew", "eventsPreparation"])
+async def test_fetch_stage_rejects_a_response_without_one_group(missing: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = stage_payload(Locale.RU)
+        del payload[missing]
+        return httpx.Response(200, json=payload, request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = TerriconClient(
+            "https://api.example/getAllEvents", http_client, stage_url=STAGE_URL, max_retries=0
+        )
+        with pytest.raises(TerriconRequestError) as caught:
+            await client.fetch_stage(Locale.RU)
+
+    assert caught.value.code == "invalid_response_shape"
+
+
+@pytest.mark.asyncio
+async def test_fetch_stage_accepts_an_empty_group() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = {**stage_payload(Locale.RU), "eventsNew": []}
+        return httpx.Response(200, json=payload, request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = TerriconClient(
+            "https://api.example/getAllEvents", http_client, stage_url=STAGE_URL, max_retries=0
+        )
+        payload = await client.fetch_stage(Locale.RU)
+
+    assert payload.events
+
+
+@pytest.mark.asyncio
 async def test_smoke_checks_stage_endpoints_when_configured() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         locale = request.url.params["lang"]

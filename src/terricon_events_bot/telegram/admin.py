@@ -103,6 +103,18 @@ class AdminTelegramController:
             f"создано {result.created_events}, обновлено {result.updated_events}."
         )
 
+    async def confirm_missing(self, message: Message, is_admin: bool) -> None:
+        if not await self._require_message_admin(message, is_admin):
+            return
+        count = await self._admin.confirm_missing()
+        if not count:
+            await message.answer("Подтверждать нечего: массово пропавших событий нет.")
+            return
+        await message.answer(
+            f"Подтверждено событий: {count}. Если сайт их не вернёт, они будут скрыты "
+            "по обычному правилу: после двух полных синхронизаций без них."
+        )
+
     async def reclassify(
         self,
         message: Message,
@@ -700,6 +712,7 @@ def build_admin_router(
     router.message.register(controller.status, Command("status"))
     router.message.register(controller.stats, Command("stats"))
     router.message.register(controller.sync, Command("sync"))
+    router.message.register(controller.confirm_missing, Command("confirm_missing"))
     router.message.register(controller.reclassify, Command("reclassify"))
     router.message.register(controller.tickets, Command("tickets"))
     router.message.register(controller.block, Command("block"))

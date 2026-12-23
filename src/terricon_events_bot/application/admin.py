@@ -5,9 +5,10 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Protocol
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from terricon_events_bot.application.sync import MASS_MISSING_ALERT
 from terricon_events_bot.domain.enums import (
     BroadcastStatus,
     ClassificationStatus,
@@ -19,6 +20,7 @@ from terricon_events_bot.domain.enums import (
     TicketStatus,
 )
 from terricon_events_bot.infrastructure.models import (
+    AdminAlert,
     AIUsage,
     Broadcast,
     BroadcastDelivery,
@@ -249,6 +251,30 @@ class AdminService:
                 classification.classified_at = None
                 classification.last_error_code = None
                 classification.result_metadata = metadata
+
+    async def confirm_missing(self) -> int:
+        """Release the events held back by the last suspicious cycle; return their number."""
+        now = self._now()
+        async with self._session_factory() as session:
+            async with session.begin():
+                sync_state = await session.get(SyncState, 1, with_for_update=True)
+                if sync_state is None or not sync_state.suspected_missing_ids:
+                    return 0
+                confirmed = sync_state.suspected_missing_ids
+                sync_state.confirmed_missing_ids = sorted(
+                    {*sync_state.confirmed_missing_ids, *confirmed}
+                )
+                sync_state.suspected_missing_ids = []
+                # The decision ends the episode: another mass loss is reported anew.
+                await session.execute(
+                    update(AdminAlert)
+                    .where(
+                        AdminAlert.fingerprint == MASS_MISSING_ALERT,
+                        AdminAlert.resolved_at.is_(None),
+                    )
+                    .values(resolved_at=now)
+                )
+                return len(confirmed)
 
     async def broadcast_delivery_report(self, broadcast_id: int) -> dict[DeliveryStatus, int]:
         async with self._session_factory() as session:

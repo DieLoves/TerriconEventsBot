@@ -11,7 +11,7 @@ from time import monotonic
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from terricon_events_bot.domain.enums import (
@@ -58,6 +58,9 @@ _THEME_PRIORITY = {theme: index for index, theme in enumerate(SourceTheme)}
 _DEFAULT_TIMEZONE = ZoneInfo("Asia/Almaty")
 _DEFAULT_FALLBACK_ALERT_AFTER = timedelta(hours=24)
 _FALLBACK_ALERT = "sync_source_fallback"
+MASS_MISSING_ALERT = "source_mass_missing"
+_MASS_MISSING_MIN_EVENTS = 5
+_MASS_MISSING_MAX_PERCENT = 10
 _COMMON_FIELDS = (
     "starts_at",
     "event_format",
@@ -126,6 +129,8 @@ class _MergedEvent:
 class _AlertData:
     kind: str
     details: dict[str, object]
+    # Otherwise every repeated cycle is sent to the admin again.
+    once_per_episode: bool = False
 
 
 class SyncService:
@@ -391,14 +396,22 @@ class SyncService:
         # Only a complete eventsByStage cycle lists every event. getAllEvents lacks
         # programs, so absence during a fallback must not count towards hiding.
         count_missing = full_success and cycle.source is SyncSource.STAGE
+        held_missing: frozenset[int] = frozenset()
+        if count_missing:
+            held_missing = await self._hold_mass_missing(
+                session, sync_state, observed_all, alerts, resolved_alerts
+            )
         created, updated_events, hidden = await self._merge_events(
             session,
             merged,
             observed_all,
             count_missing,
+            held_missing,
             baseline_before,
             now,
         )
+        if count_missing:
+            await self._prune_confirmed_missing(session, sync_state, observed_all)
 
         baseline_completed = full_success and not baseline_before
         sync_state.last_attempt_at = now
@@ -447,6 +460,65 @@ class SyncService:
                     },
                 },
             )
+
+    async def _hold_mass_missing(
+        self,
+        session: AsyncSession,
+        sync_state: SyncState,
+        observed_all: set[int],
+        alerts: dict[str, _AlertData],
+        resolved_alerts: set[str],
+    ) -> frozenset[int]:
+        """Return missing events that must not be counted: the response looks incomplete."""
+        available = await session.scalar(
+            select(func.count()).select_from(Event).where(Event.is_available.is_(True))
+        )
+        unconfirmed = (
+            await session.scalars(
+                select(Event.source_id)
+                .where(
+                    Event.is_available.is_(True),
+                    Event.source_id.not_in(observed_all | set(sync_state.confirmed_missing_ids)),
+                )
+                .order_by(Event.source_id)
+            )
+        ).all()
+        if (
+            len(unconfirmed) < _MASS_MISSING_MIN_EVENTS
+            or len(unconfirmed) * 100 <= (available or 0) * _MASS_MISSING_MAX_PERCENT
+        ):
+            sync_state.suspected_missing_ids = []
+            resolved_alerts.add(MASS_MISSING_ALERT)
+            return frozenset()
+        sync_state.suspected_missing_ids = list(unconfirmed)
+        alerts[MASS_MISSING_ALERT] = _AlertData(
+            kind=MASS_MISSING_ALERT,
+            details={"affected": len(unconfirmed)},
+            once_per_episode=True,
+        )
+        return frozenset(unconfirmed)
+
+    @staticmethod
+    async def _prune_confirmed_missing(
+        session: AsyncSession, sync_state: SyncState, observed_all: set[int]
+    ) -> None:
+        """A confirmation lasts until its event is hidden or listed by the site again."""
+        if not sync_state.confirmed_missing_ids:
+            return
+        await session.flush()
+        sync_state.confirmed_missing_ids = list(
+            (
+                await session.scalars(
+                    select(Event.source_id)
+                    .where(
+                        Event.is_available.is_(True),
+                        Event.source_id.in_(sync_state.confirmed_missing_ids),
+                        Event.source_id.not_in(observed_all),
+                    )
+                    .order_by(Event.source_id)
+                )
+            ).all()
+        )
 
     async def _update_endpoint_tracking(
         self,
@@ -582,6 +654,7 @@ class SyncService:
         merged: Mapping[int, _MergedEvent],
         observed_all: set[int],
         count_missing: bool,
+        held_missing: frozenset[int],
         baseline_before: bool,
         now: datetime,
     ) -> tuple[int, int, int]:
@@ -823,7 +896,7 @@ class SyncService:
         for event in db_events:
             if not count_missing or not event.is_available:
                 continue
-            if event.source_id in observed_all:
+            if event.source_id in observed_all or event.source_id in held_missing:
                 continue
             event.missing_streak += 1
             if event.missing_streak < 2:
@@ -1055,4 +1128,6 @@ class SyncService:
             else:
                 alert.details = alert_data.details
                 alert.occurrence_count += 1
-                alert.last_seen_at = now
+                # A newer last_seen_at makes AdminAlertService send the alert again.
+                if not alert_data.once_per_episode:
+                    alert.last_seen_at = now

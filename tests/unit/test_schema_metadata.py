@@ -92,7 +92,7 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
     revisions = list(scripts.walk_revisions(base="base", head="heads"))
 
-    assert scripts.get_heads() == ["0013_default_subscriptions"]
+    assert scripts.get_heads() == ["0014_mass_missing"]
     assert [revision.revision for revision in reversed(revisions)] == [
         "0001_core",
         "0002_sync_subscriptions",
@@ -107,6 +107,7 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
         "0011_groq_shared_quota",
         "0012_hybrid_source",
         "0013_default_subscriptions",
+        "0014_mass_missing",
     ]
 
 
