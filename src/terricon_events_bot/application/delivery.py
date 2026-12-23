@@ -60,6 +60,10 @@ _BUTTON_TITLE_LIMIT = 40
 _DEFAULT_LEASE = timedelta(minutes=5)
 # How long a change of a known event waits for its reclassification.
 _CLASSIFICATION_WAIT = timedelta(minutes=30)
+# An unexpected error may come after Telegram has accepted the message, so a delivery gets
+# one more attempt after it, not an endless series of copies.
+UNEXPECTED_ERROR = "unexpected_error"
+UNEXPECTED_ERROR_DELAY = timedelta(minutes=5)
 _INSERT_BATCH_SIZE = 1000
 # Payload of a batch whose digest has not been assembled yet. An assembled payload has no
 # such key, like the ready batches queued before digests were assembled at sending.
@@ -334,7 +338,8 @@ def _delivery_is_held() -> ColumnElement[bool]:
 
     Either the event has a change nobody has been assigned yet: a digest assembled now would
     contradict the event or lose what that change completes. Or an earlier message about the
-    event is still on its way to the user in an assembled batch and must not be overtaken.
+    event is still on its way to the user in a claimed batch and must not be overtaken.
+    Among unassembled batches only the later one waits, so they never wait for each other.
     """
     waiting_change = select(DomainChange.id).where(
         DomainChange.event_id == NotificationDelivery.event_id,
@@ -351,7 +356,11 @@ def _delivery_is_held() -> ColumnElement[bool]:
             # The part with this event may have been sent already.
             earlier.status.not_in(_CLOSED_DELIVERY),
             batch.status.in_((DeliveryStatus.PROCESSING, DeliveryStatus.RETRY_WAIT)),
-            ~batch.payload.contains(_UNASSEMBLED),
+            or_(
+                ~batch.payload.contains(_UNASSEMBLED),
+                NotificationDelivery.outbox_id.is_(None),
+                batch.id < NotificationDelivery.outbox_id,
+            ),
         )
     )
     return or_(
@@ -361,7 +370,7 @@ def _delivery_is_held() -> ColumnElement[bool]:
 
 
 def _event_is_unannounced() -> ColumnElement[bool]:
-    """The announcement was skipped or failed and nothing else about the event was sent."""
+    """The announcement never reached the user and nothing else about the event was sent."""
     other = aliased(NotificationDelivery)
     same_event = and_(
         other.user_id == NotificationDelivery.user_id,
@@ -370,7 +379,7 @@ def _event_is_unannounced() -> ColumnElement[bool]:
     lost_announcement = select(other.id).where(
         same_event,
         other.notification_type == NotificationType.NEW_EVENT,
-        other.status.in_((DeliveryStatus.SKIPPED, DeliveryStatus.FAILED)),
+        other.status.in_((DeliveryStatus.SKIPPED, DeliveryStatus.FAILED, DeliveryStatus.BLOCKED)),
     )
     sent = select(other.id).where(same_event, other.status == DeliveryStatus.SENT)
     return and_(
@@ -693,6 +702,14 @@ class DeliveryWorker:
                 outcome = await self._deliver(outbox_id)
             except Exception as error:
                 errors.append(error)
+                try:
+                    await self._record_unexpected_error(outbox_id)
+                except Exception as record_error:
+                    # The batch is claimed again when its lease ends.
+                    _LOGGER.error(
+                        "Digest failure could not be stored",
+                        extra={"error_code": type(record_error).__name__},
+                    )
             else:
                 counts[outcome] += 1
         if errors:
@@ -827,8 +844,8 @@ class DeliveryWorker:
                         .where(NotificationDelivery.id.in_(held_ids))
                         .values(status=DeliveryStatus.PENDING, outbox_id=None)
                     )
-                entries = await self._digest_entries(
-                    session, [row for row in rows if not row.is_held], locale, now
+                entries = self._digest_entries(
+                    [row for row in rows if not row.is_held], locale, now
                 )
                 shown_ids = [item for entry in entries for item in entry.delivery_ids]
                 await session.execute(
@@ -861,7 +878,9 @@ class DeliveryWorker:
 
     @staticmethod
     async def _batch_rows(session: AsyncSession, outbox_id: int) -> Sequence[Any]:
-        # One statement: the event and its waiting changes must come from one snapshot.
+        # One statement: the event, its texts and its waiting changes must come from one
+        # snapshot, or a sync committing in between would mix two revisions of the event.
+        ru, kz = aliased(EventLocalization), aliased(EventLocalization)
         return (
             await session.execute(
                 select(
@@ -874,11 +893,17 @@ class DeliveryWorker:
                     Event.registration_url,
                     Event.recording_url,
                     Event.event_type,
+                    ru.title.label("title_ru"),
+                    kz.title.label("title_kz"),
+                    ru.details_url.label("details_url_ru"),
+                    kz.details_url.label("details_url_kz"),
                     _delivery_is_held().label("is_held"),
                     _event_is_unannounced().label("is_unannounced"),
                 )
                 .join(DomainChange, DomainChange.id == NotificationDelivery.domain_change_id)
                 .join(Event, Event.id == NotificationDelivery.event_id)
+                .outerjoin(ru, and_(ru.event_id == Event.id, ru.locale == Locale.RU))
+                .outerjoin(kz, and_(kz.event_id == Event.id, kz.locale == Locale.KZ))
                 .where(NotificationDelivery.outbox_id == outbox_id)
                 .order_by(
                     NotificationDelivery.event_id,
@@ -888,25 +913,10 @@ class DeliveryWorker:
             )
         ).all()
 
-    async def _digest_entries(
-        self, session: AsyncSession, rows: Sequence[Any], locale: Locale, now: datetime
+    def _digest_entries(
+        self, rows: Sequence[Any], locale: Locale, now: datetime
     ) -> tuple[DigestEntry, ...]:
         """Describe the events of the batch as they are now, without the outdated ones."""
-        event_ids = sorted({row.event_id for row in rows})
-        localizations = (
-            (
-                await session.scalars(
-                    select(EventLocalization).where(EventLocalization.event_id.in_(event_ids))
-                )
-            ).all()
-            if event_ids
-            else []
-        )
-        titles: dict[int, dict[Locale, str]] = defaultdict(dict)
-        details_urls: dict[int, dict[Locale, str | None]] = defaultdict(dict)
-        for localization in localizations:
-            titles[localization.event_id][localization.locale] = localization.title
-            details_urls[localization.event_id][localization.locale] = localization.details_url
         grouped: dict[int, list[Any]] = defaultdict(list)
         for row in rows:
             grouped[row.event_id].append(row)
@@ -933,10 +943,10 @@ class DeliveryWorker:
             )
             if entry_type is None:
                 continue
-            localized = titles[event_id]
-            title = localized.get(locale) or localized.get(Locale.RU) or localized.get(Locale.KZ)
-            details = details_urls[event_id]
-            details_url = details.get(locale) or details.get(Locale.RU) or details.get(Locale.KZ)
+            titles = {Locale.RU: event.title_ru, Locale.KZ: event.title_kz}
+            title = titles[locale] or event.title_ru or event.title_kz
+            details = {Locale.RU: event.details_url_ru, Locale.KZ: event.details_url_kz}
+            details_url = details[locale] or event.details_url_ru or event.details_url_kz
             entries.append(
                 DigestEntry(
                     event_id=event_id,
@@ -1090,6 +1100,37 @@ class DeliveryWorker:
                     )
                 )
                 return True
+
+    async def _record_unexpected_error(self, outbox_id: int) -> None:
+        """Allow one more attempt after an unexpected error, then give the batch up.
+
+        A known transient error overwrites the code, so only errors in a row count.
+        """
+        next_attempt = self._now() + UNEXPECTED_ERROR_DELAY
+        async with self._session_factory() as session:
+            async with session.begin():
+                outbox = await session.get(NotificationOutbox, outbox_id, with_for_update=True)
+                if outbox is None or outbox.status is not DeliveryStatus.PROCESSING:
+                    return
+                repeated = outbox.last_error_code == UNEXPECTED_ERROR
+                status = DeliveryStatus.FAILED if repeated else DeliveryStatus.RETRY_WAIT
+                outbox.status = status
+                if not repeated:
+                    outbox.available_at = next_attempt
+                outbox.locked_at = None
+                outbox.last_error_code = UNEXPECTED_ERROR
+                await session.execute(
+                    update(NotificationDelivery)
+                    .where(
+                        NotificationDelivery.outbox_id == outbox_id,
+                        NotificationDelivery.status.not_in(_CLOSED_DELIVERY),
+                    )
+                    .values(
+                        status=status,
+                        next_attempt_at=None if repeated else next_attempt,
+                        last_error_code=UNEXPECTED_ERROR,
+                    )
+                )
 
     async def _fail(self, outbox_id: int, code: str) -> None:
         async with self._session_factory() as session:

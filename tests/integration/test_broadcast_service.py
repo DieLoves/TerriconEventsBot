@@ -503,3 +503,158 @@ async def test_delivery_started_before_the_upgrade_takes_the_current_language_on
     assert result.sent == 1
     assert [value for _, _, value in gateway.calls] == ["Қ" * 1000]
     assert await stored_locale(session_factory) is Locale.KZ
+
+
+UNDECODABLE = ValueError("undecodable response")
+
+
+class ScriptedGateway(FakeGateway):
+    """Raises the scripted errors of one user after Telegram has accepted the message."""
+
+    def __init__(self, telegram_id: int, *errors: Exception | None) -> None:
+        super().__init__()
+        self.telegram_id = telegram_id
+        self.errors = list(errors)
+
+    async def _send(self, kind: str, telegram_id: int, value: str) -> int:
+        message_id = await super()._send(kind, telegram_id, value)
+        error = self.errors.pop(0) if telegram_id == self.telegram_id and self.errors else None
+        if error is not None:
+            raise error
+        return message_id
+
+
+async def confirmed_broadcast(
+    session_factory: async_sessionmaker[AsyncSession], clock: FrozenClock, body: str
+) -> int:
+    service = BroadcastService(session_factory, clock=cast(Clock, clock))
+    draft = await service.create_draft(9_000_031, BroadcastAudience.RU)
+    await service.set_body(draft.broadcast_id, Locale.RU, body)
+    await service.confirm(draft.broadcast_id)
+    return draft.broadcast_id
+
+
+async def stored_delivery(
+    session_factory: async_sessionmaker[AsyncSession], user_id: int
+) -> BroadcastDelivery:
+    async with session_factory() as session:
+        delivery = await session.scalar(
+            select(BroadcastDelivery).where(BroadcastDelivery.user_id == user_id)
+        )
+    assert delivery is not None
+    return delivery
+
+
+async def run_worker(worker: BroadcastWorker) -> str | None:
+    """One run of the worker; returns the type of the error it raised."""
+    try:
+        await worker.run_batch()
+    except Exception as error:
+        return type(error).__name__
+    return None
+
+
+@pytest.mark.asyncio
+async def test_broken_recipient_gets_two_copies_and_does_not_stop_the_broadcast(
+    broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = broadcast_database
+    broken = await add_user(session_factory, 7_200_101, Locale.RU)
+    for telegram_id in (7_200_102, 7_200_103):
+        await add_user(session_factory, telegram_id, Locale.RU)
+    clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
+    broadcast_id = await confirmed_broadcast(session_factory, clock, "Hello")
+    gateway = ScriptedGateway(7_200_101, *[UNDECODABLE] * 100)
+    worker = BroadcastWorker(
+        session_factory, cast(BroadcastGateway, gateway), clock=cast(Clock, clock)
+    )
+
+    first = await run_worker(worker)
+    first_calls = [telegram_id for _, telegram_id, _ in gateway.calls]
+    waiting = await stored_delivery(session_factory, broken)
+    errors = []
+    for _ in range(3 * 120):
+        clock.current += timedelta(seconds=30)
+        errors.append(await run_worker(worker))
+
+    assert first == "ValueError"
+    assert first_calls == [7_200_101, 7_200_102, 7_200_103]
+    assert waiting.status is DeliveryStatus.RETRY_WAIT
+    assert waiting.last_error_code == "unexpected_error"
+    assert waiting.next_attempt_at == datetime(2030, 1, 1, 12, 5, tzinfo=UTC)
+    assert [index for index, error in enumerate(errors) if error] == [9]
+    assert [telegram_id for _, telegram_id, _ in gateway.calls[3:]] == [7_200_101]
+    failed = await stored_delivery(session_factory, broken)
+    assert (failed.status, failed.locked_at) == (DeliveryStatus.FAILED, None)
+    async with session_factory() as session:
+        broadcast = await session.get(Broadcast, broadcast_id)
+    assert broadcast is not None and broadcast.status is BroadcastStatus.COMPLETED
+    assert (broadcast.sent_count, broadcast.failed_count) == (2, 1)
+    ((_, report),) = gateway.reports
+    assert "Доставлено: 2" in report and "; ошибок: 1;" in report
+
+
+@pytest.mark.asyncio
+async def test_broadcast_continues_from_the_unsent_part_after_an_unexpected_error(
+    broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = broadcast_database
+    user_id = await add_user(session_factory, 7_200_111, Locale.RU)
+    clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
+    await confirmed_broadcast(session_factory, clock, "A" * 4000 + "B" * 4000 + "C")
+    transient = TelegramSendError("network", transient=True)
+    # A known Telegram error in between starts the count of unexpected ones again.
+    gateway = ScriptedGateway(7_200_111, None, UNDECODABLE, transient, UNDECODABLE)
+    worker = BroadcastWorker(
+        session_factory, cast(BroadcastGateway, gateway), clock=cast(Clock, clock)
+    )
+
+    results = []
+    for _ in range(4):
+        results.append(await run_worker(worker))
+        clock.current += timedelta(minutes=5)
+
+    assert results == ["ValueError", None, "ValueError", None]
+    assert [value[0] for _, _, value in gateway.calls] == ["A", "B", "B", "B", "B", "C"]
+    delivery = await stored_delivery(session_factory, user_id)
+    assert (delivery.status, delivery.last_error_code) == (DeliveryStatus.SENT, None)
+
+
+@pytest.mark.asyncio
+async def test_broadcast_delivery_keeps_its_lease_when_the_error_cannot_be_stored(
+    broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = broadcast_database
+    user_id = await add_user(session_factory, 7_200_121, Locale.RU)
+    clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
+    await confirmed_broadcast(session_factory, clock, "Hello")
+    database_down = False
+
+    def unreliable_factory() -> AsyncSession:
+        if database_down:
+            raise OSError("connection refused")
+        return session_factory()
+
+    class Gateway(FakeGateway):
+        async def _send(self, kind: str, telegram_id: int, value: str) -> int:
+            nonlocal database_down
+            database_down = True
+            raise UNDECODABLE
+
+    worker = BroadcastWorker(
+        cast("async_sessionmaker[AsyncSession]", unreliable_factory),
+        cast(BroadcastGateway, Gateway()),
+        clock=cast(Clock, clock),
+    )
+
+    with pytest.raises(ValueError, match="undecodable"):
+        await worker.run_batch()
+
+    delivery = await stored_delivery(session_factory, user_id)
+    assert (delivery.status, delivery.last_error_code) == (DeliveryStatus.PROCESSING, None)
+    clock.current += timedelta(minutes=5)
+    gateway = FakeGateway()
+    result = await BroadcastWorker(
+        session_factory, cast(BroadcastGateway, gateway), clock=cast(Clock, clock)
+    ).run_batch()
+    assert result.sent == 1
