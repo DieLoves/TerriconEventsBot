@@ -29,7 +29,8 @@ _ALERT_HINTS = {
     MASS_MISSING_ALERT: (
         "Эти события разом исчезли из ответа сайта. "
         "Они остаются в каталоге, отмены не отправляются.\n"
-        "Если события действительно удалены, отправьте /confirm_missing."
+        "Если события действительно удалены с сайта, отправьте:\n"
+        "/confirm_missing {affected}"
     ),
 }
 _OPERATIONAL_ALERT_KINDS = frozenset(
@@ -376,7 +377,7 @@ class AdminAlertService:
                 text_value = f"{text_value}\nЗатронуто: {affected}"[:4096]
             hint = _ALERT_HINTS.get(alert.kind)
             if hint is not None:
-                text_value = f"{text_value}\n{hint}"[:4096]
+                text_value = f"{text_value}\n{hint.format(affected=affected)}"[:4096]
         await self._gateway.send_alert(text_value)
         now = self._now()
         async with self._session_factory() as session:

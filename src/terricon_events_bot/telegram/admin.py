@@ -103,16 +103,28 @@ class AdminTelegramController:
             f"создано {result.created_events}, обновлено {result.updated_events}."
         )
 
-    async def confirm_missing(self, message: Message, is_admin: bool) -> None:
+    async def confirm_missing(
+        self,
+        message: Message,
+        command: CommandObject,
+        is_admin: bool,
+    ) -> None:
         if not await self._require_message_admin(message, is_admin):
             return
-        count = await self._admin.confirm_missing()
-        if not count:
+        result = await self._admin.confirm_missing(self._positive_id(command.args))
+        if not result.count:
             await message.answer("Подтверждать нечего: массово пропавших событий нет.")
             return
+        if not result.confirmed:
+            await message.answer(
+                f"Ничего не подтверждено. Сейчас пропавших событий: {result.count}.\n"
+                "Если они действительно удалены с сайта, отправьте:\n"
+                f"/confirm_missing {result.count}"
+            )
+            return
         await message.answer(
-            f"Подтверждено событий: {count}. Если сайт их не вернёт, они будут скрыты "
-            "по обычному правилу: после двух полных синхронизаций без них."
+            f"Подтверждено событий: {result.count}. Если сайт их не вернёт, они будут скрыты "
+            "по обычному правилу: после двух учтённых пропусков."
         )
 
     async def reclassify(
@@ -689,7 +701,7 @@ class AdminTelegramController:
 
     @staticmethod
     def _positive_id(value: str | None) -> int | None:
-        if value is None or not value.strip().isdigit():
+        if value is None or not value.strip().isdecimal():
             return None
         result = int(value.strip())
         return result if result > 0 else None

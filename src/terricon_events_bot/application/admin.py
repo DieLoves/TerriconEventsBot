@@ -82,6 +82,14 @@ class AdminStats:
     ai_cost_usd: Decimal
 
 
+@dataclass(frozen=True, slots=True)
+class MissingConfirmation:
+    """``count`` is the size of the suspected set the decision was compared with."""
+
+    count: int
+    confirmed: bool
+
+
 class AdminService:
     def __init__(
         self,
@@ -252,15 +260,21 @@ class AdminService:
                 classification.last_error_code = None
                 classification.result_metadata = metadata
 
-    async def confirm_missing(self) -> int:
-        """Release the events held back by the last suspicious cycle; return their number."""
+    async def confirm_missing(self, expected: int | None) -> MissingConfirmation:
+        """Release the events held back by the last suspicious cycle.
+
+        ``expected`` is the number the admin saw. The set may have grown since the
+        single alert, so nothing changes unless it equals the current size.
+        """
         now = self._now()
         async with self._session_factory() as session:
             async with session.begin():
                 sync_state = await session.get(SyncState, 1, with_for_update=True)
                 if sync_state is None or not sync_state.suspected_missing_ids:
-                    return 0
+                    return MissingConfirmation(0, confirmed=False)
                 confirmed = sync_state.suspected_missing_ids
+                if expected != len(confirmed):
+                    return MissingConfirmation(len(confirmed), confirmed=False)
                 sync_state.confirmed_missing_ids = sorted(
                     {*sync_state.confirmed_missing_ids, *confirmed}
                 )
@@ -274,7 +288,7 @@ class AdminService:
                     )
                     .values(resolved_at=now)
                 )
-                return len(confirmed)
+                return MissingConfirmation(len(confirmed), confirmed=True)
 
     async def broadcast_delivery_report(self, broadcast_id: int) -> dict[DeliveryStatus, int]:
         async with self._session_factory() as session:

@@ -410,8 +410,7 @@ class SyncService:
             baseline_before,
             now,
         )
-        if count_missing:
-            await self._prune_confirmed_missing(session, sync_state, observed_all)
+        await self._prune_confirmed_missing(session, sync_state, observed_all)
 
         baseline_completed = full_success and not baseline_before
         sync_state.last_attempt_at = now
@@ -459,6 +458,7 @@ class SyncService:
                         if outcome.source is SyncSource.STAGE and not outcome.succeeded
                     },
                 },
+                once_per_episode=True,
             )
 
     async def _hold_mass_missing(
@@ -502,7 +502,7 @@ class SyncService:
     async def _prune_confirmed_missing(
         session: AsyncSession, sync_state: SyncState, observed_all: set[int]
     ) -> None:
-        """A confirmation lasts until its event is hidden or listed by the site again."""
+        """A confirmation lasts until its event is hidden or listed by either source."""
         if not sync_state.confirmed_missing_ids:
             return
         await session.flush()

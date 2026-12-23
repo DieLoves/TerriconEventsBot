@@ -6,9 +6,12 @@ from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from aiogram.filters import CommandObject
+from aiogram.types import Message
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -47,6 +50,7 @@ from terricon_events_bot.infrastructure.terricon.client import (
 )
 from terricon_events_bot.infrastructure.terricon.dto import TerriconEventDTO
 from terricon_events_bot.infrastructure.terricon.normalization import normalize_event
+from terricon_events_bot.telegram.admin import AdminTelegramController
 
 pytestmark = pytest.mark.postgres
 
@@ -1247,8 +1251,8 @@ async def test_confirmed_events_are_hidden_after_two_cycles_while_new_losses_are
 
     publish_bulk(source, BULK_IDS[5:])
     await service.run(SyncTrigger.SCHEDULED)
-    assert await admin.confirm_missing() == 5
-    assert await admin.confirm_missing() == 0
+    assert (await admin.confirm_missing(5)).confirmed
+    assert not (await admin.confirm_missing(5)).confirmed
     assert await missing_ids(session_factory) == ([], confirmed_gone)
 
     # A different, larger disappearance does not ride on the confirmation.
@@ -1282,7 +1286,7 @@ async def test_confirmation_ends_when_the_event_reappears(
     await service.run(SyncTrigger.STARTUP)
     publish_bulk(source, BULK_IDS[6:])
     await service.run(SyncTrigger.SCHEDULED)
-    assert await AdminService(session_factory).confirm_missing() == 6
+    assert (await AdminService(session_factory).confirm_missing(6)).confirmed
 
     publish_bulk(source, BULK_IDS[1:])
     await service.run(SyncTrigger.SCHEDULED)
@@ -1308,7 +1312,7 @@ async def test_fallback_cycle_leaves_the_mass_missing_episode_untouched(
     await service.run(SyncTrigger.STARTUP)
     publish_bulk(source, BULK_IDS[5:])
     await service.run(SyncTrigger.SCHEDULED)
-    assert await AdminService(session_factory).confirm_missing() == 5
+    assert (await AdminService(session_factory).confirm_missing(5)).confirmed
     publish_bulk(source, BULK_IDS[10:])
     await service.run(SyncTrigger.SCHEDULED)
     before = await missing_ids(session_factory)
@@ -1368,7 +1372,7 @@ async def test_admin_gets_one_message_per_mass_missing_episode(
     assert await cycle(BULK_IDS[5:]) == 1
     assert "source_mass_missing" in gateway.messages[0]
     assert "Затронуто: 5" in gateway.messages[0]
-    assert "/confirm_missing" in gateway.messages[0]
+    assert gateway.messages[0].endswith("/confirm_missing 5")
     assert await cycle(BULK_IDS[5:]) == 0
     assert await cycle(BULK_IDS[7:]) == 0
 
@@ -1376,3 +1380,145 @@ async def test_admin_gets_one_message_per_mass_missing_episode(
     assert await cycle(BULK_IDS[6:]) == 1
     assert len(gateway.messages) == 2
     assert "Затронуто: 6" in gateway.messages[1]
+
+
+async def send_confirm_missing(
+    session_factory: async_sessionmaker[AsyncSession], args: str | None
+) -> str:
+    controller = AdminTelegramController(
+        AdminService(session_factory),
+        *(cast(Any, Mock()) for _ in range(5)),
+        admin_chat_id=100,
+    )
+    message = Mock(spec=Message)
+    message.chat = message.from_user = Mock(id=100)
+    message.answer = AsyncMock()
+    await controller.confirm_missing(
+        cast(Message, message), CommandObject(command="confirm_missing", args=args), True
+    )
+    message.answer.assert_awaited_once()
+    return str(message.answer.await_args.args[0])
+
+
+@pytest.mark.asyncio
+async def test_a_set_that_grew_after_the_alert_is_not_confirmed_by_the_old_number(
+    sync_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = sync_database
+    clock = SharedClock()
+    source = FakeSource(full_payloads(), stage=True)
+    service = SyncService(session_factory, source, clock=clock)
+    gateway = RecordingAlertGateway()
+    alerts = AdminAlertService(
+        session_factory, cast(AdminAlertGateway, gateway), clock=cast(Clock, clock)
+    )
+
+    async def cycle() -> int:
+        clock.value += timedelta(hours=2)
+        result = await service.run(SyncTrigger.SCHEDULED)
+        clock.value += timedelta(minutes=1)
+        await alerts.dispatch()
+        return result.hidden_events
+
+    publish_bulk(source, BULK_IDS)
+    await cycle()
+    publish_bulk(source, BULK_IDS[5:])
+    await cycle()
+    (alert_text,) = gateway.messages
+    command = alert_text.splitlines()[-1]
+
+    source.payloads = {key: EndpointPayload((), frozenset(), 0, 1) for key in source.payloads}
+    publish_bulk(source, ())
+    await cycle()
+    before = await missing_ids(session_factory)
+    replies = [
+        await send_confirm_missing(session_factory, args)
+        for args in (command.partition(" ")[2] or None, None, "all", "²")
+    ]
+    hidden = [await cycle(), await cycle()]
+
+    assert hidden == [0, 0]
+    assert len(before[0]) == 20 and before[1] == []
+    assert await missing_ids(session_factory) == before
+    assert command == "/confirm_missing 5"
+    assert all(reply.endswith("/confirm_missing 20") for reply in replies)
+    assert gateway.messages == [alert_text]
+
+    reply = await send_confirm_missing(session_factory, "20")
+    assert reply.startswith("Подтверждено событий: 20.")
+    assert [await cycle(), await cycle()] == [0, 20]
+
+
+@pytest.mark.asyncio
+async def test_fallback_listing_a_confirmed_event_withdraws_the_confirmation(
+    sync_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = sync_database
+    source = FakeSource(full_payloads(), stage=True)
+    service = SyncService(session_factory, source, clock=MutableClock())
+    publish_bulk(source, BULK_IDS)
+    await service.run(SyncTrigger.STARTUP)
+    publish_bulk(source, BULK_IDS[5:])
+    await service.run(SyncTrigger.SCHEDULED)
+    assert (await send_confirm_missing(session_factory, "5")).startswith("Подтверждено")
+    publish_bulk(source, BULK_IDS[10:])
+    await service.run(SyncTrigger.SCHEDULED)
+    suspected = list(BULK_IDS[5:10])
+    assert await missing_ids(session_factory) == (suspected, list(BULK_IDS[:5]))
+
+    # The fallback lists four of the five confirmed events and one suspected event.
+    source.stage_failures[Locale.RU] = TerriconRequestError("timeout", 4)
+    listed = (*BULK_IDS[:4], BULK_IDS[5])
+    for locale in Locale:
+        event = source_event(locale, SourceTheme.IT)
+        replace_payload_events(
+            source,
+            locale,
+            SourceTheme.IT,
+            (event, *(replace(event, source_id=source_id) for source_id in listed)),
+        )
+    assert (await service.run(SyncTrigger.SCHEDULED)).status is SyncRunStatus.SUCCEEDED
+    after_fallback = await missing_ids(session_factory)
+
+    source.stage_failures.clear()
+    source.payloads = {key: EndpointPayload((), frozenset(), 0, 1) for key in source.payloads}
+    publish_bulk(source, ())
+    await service.run(SyncTrigger.SCHEDULED)
+    await service.run(SyncTrigger.SCHEDULED)
+
+    # Only the event the fallback did not list keeps its confirmation.
+    assert await hidden_ids(session_factory) == [BULK_IDS[4]]
+    assert after_fallback == (suspected, [BULK_IDS[4]])
+
+
+@pytest.mark.asyncio
+async def test_admin_gets_one_message_per_prolonged_fallback(
+    sync_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = sync_database
+    clock = SharedClock()
+    source = FakeSource(full_payloads(), stage=True)
+    service = SyncService(session_factory, source, clock=clock)
+    gateway = RecordingAlertGateway()
+    alerts = AdminAlertService(
+        session_factory, cast(AdminAlertGateway, gateway), clock=cast(Clock, clock)
+    )
+
+    async def cycles(count: int) -> list[int]:
+        sent = []
+        for _ in range(count):
+            clock.value += timedelta(hours=8)
+            await service.run(SyncTrigger.SCHEDULED)
+            clock.value += timedelta(minutes=1)
+            sent.append(await alerts.dispatch())
+        return sent
+
+    failure = TerriconRequestError("timeout", 4)
+    source.stage_failures[Locale.KZ] = failure
+    assert await cycles(6) == [0, 0, 0, 1, 0, 0]
+    source.stage_failures.clear()
+    assert await cycles(1) == [0]
+    source.stage_failures[Locale.KZ] = failure
+    assert await cycles(5) == [0, 0, 0, 1, 0]
+    assert len(gateway.messages) == 2
+    assert all("sync_source_fallback" in message for message in gateway.messages)

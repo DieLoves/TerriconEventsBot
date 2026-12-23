@@ -15,7 +15,12 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import Message, Update
 from test_telegram_flow import FakeTelegramSession, message_payload, telegram_user
 
-from terricon_events_bot.application.admin import AdminEndpointStatus, AdminService, AdminStatus
+from terricon_events_bot.application.admin import (
+    AdminEndpointStatus,
+    AdminService,
+    AdminStatus,
+    MissingConfirmation,
+)
 from terricon_events_bot.application.broadcasts import BroadcastDraft, BroadcastService
 from terricon_events_bot.application.catalog import CatalogQuery, CatalogStateStore
 from terricon_events_bot.application.feedback import FeedbackService, FeedbackTicketView
@@ -315,7 +320,7 @@ def sent_texts(session: FakeTelegramSession) -> list[str]:
         "/status",
         "/stats",
         "/sync",
-        "/confirm_missing",
+        "/confirm_missing 5",
         "/reclassify 1",
         "/tickets",
         "/block 7",
@@ -339,24 +344,38 @@ async def test_admin_command_is_refused_in_a_foreign_chat(tmp_path: Path, comman
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("count", "expected"),
-    [(12, "Подтверждено событий: 12."), (0, "Подтверждать нечего")],
+    ("command", "expected", "result", "reply"),
+    [
+        ("12", 12, MissingConfirmation(12, confirmed=True), "Подтверждено событий: 12."),
+        ("12", 12, MissingConfirmation(0, confirmed=False), "Подтверждать нечего"),
+        ("12", 12, MissingConfirmation(20, confirmed=False), "Ничего не подтверждено."),
+        ("", None, MissingConfirmation(20, confirmed=False), "Ничего не подтверждено."),
+        ("all", None, MissingConfirmation(20, confirmed=False), "Ничего не подтверждено."),
+        ("²", None, MissingConfirmation(20, confirmed=False), "Ничего не подтверждено."),
+    ],
 )
-async def test_confirm_missing_reports_the_number_of_events(
-    tmp_path: Path, count: int, expected: str
+async def test_confirm_missing_passes_the_number_and_reports_the_result(
+    tmp_path: Path,
+    command: str,
+    expected: int | None,
+    result: MissingConfirmation,
+    reply: str,
 ) -> None:
     feedback, broadcasts, gateway = admin_mocks(pending_ticket=None, draft=None)
     admin = Mock(spec=AdminService)
-    admin.confirm_missing = AsyncMock(return_value=count)
+    admin.confirm_missing = AsyncMock(return_value=result)
     dispatcher, _, _ = build_application(
         tmp_path, feedback=feedback, broadcasts=broadcasts, gateway=gateway, admin=admin
     )
 
-    session = await feed_text(dispatcher, "/confirm_missing", chat_id=ADMIN_CHAT_ID)
+    session = await feed_text(
+        dispatcher, f"/confirm_missing {command}".strip(), chat_id=ADMIN_CHAT_ID
+    )
 
     (text,) = sent_texts(session)
-    assert text.startswith(expected)
-    admin.confirm_missing.assert_awaited_once_with()
+    assert text.startswith(reply)
+    assert text.endswith("/confirm_missing 20") is (result.count == 20)
+    admin.confirm_missing.assert_awaited_once_with(expected)
 
 
 @pytest.mark.asyncio
@@ -373,7 +392,7 @@ async def test_confirm_missing_is_refused_for_a_regular_user(tmp_path: Path) -> 
         is_admin=False,
     )
 
-    await feed_text(dispatcher, "/confirm_missing")
+    await feed_text(dispatcher, "/confirm_missing 5")
 
     admin.confirm_missing.assert_not_awaited()
 
