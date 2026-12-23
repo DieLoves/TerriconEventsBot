@@ -119,7 +119,7 @@ def bot_answering(status_code: int, content: str) -> Bot:
     """A bot whose session feeds ``content`` through aiogram's real response parsing."""
     session = AiohttpSession()
 
-    async def make_request(bot: Bot, method: Any, timeout: int | None = None) -> Any:
+    async def make_request(bot: Bot, method: Any, **_: Any) -> Any:
         return session.check_response(bot, method, status_code, content).result
 
     session.make_request = make_request  # type: ignore[method-assign]
