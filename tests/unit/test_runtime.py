@@ -229,3 +229,12 @@ def test_container_healthcheck_checks_heartbeat_age_without_python(
     )
 
     assert completed.returncode == expected
+
+
+def test_postgres_healthchecks_ignore_the_socket_only_initialization_server() -> None:
+    root = Path(__file__).resolve().parents[2]
+    compose = yaml.safe_load((root / "compose.yaml").read_text(encoding="utf-8"))
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+
+    assert "-h 127.0.0.1" in compose["services"]["db"]["healthcheck"]["test"][1]
+    assert "-h 127.0.0.1" in workflow["jobs"]["checks"]["services"]["postgres"]["options"]

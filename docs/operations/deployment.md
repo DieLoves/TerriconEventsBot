@@ -86,14 +86,16 @@ BACKUP_DIR=/var/backups/terricon-events-bot ./scripts/restore-smoke.sh
 5. Пересоздать приложение и проверить состояние:
 
    ```bash
-   docker compose up -d app
+   docker compose up -d --wait app
    docker compose ps
    docker compose exec -T app terricon-healthcheck
    ```
 
    `terricon-healthcheck` должен вывести `database`, `schema` и `heartbeat` со значением `true`.
-   Сам контейнер проверяется проще: статус `healthy` означает, что файл `HEARTBEAT_FILE` обновлён не
-   больше 90 секунд назад. Бот обновляет его только после записи heartbeat в БД.
+   Запускать его нужно после `--wait`: в БД может ещё лежать свежий heartbeat прежнего контейнера.
+   Сам контейнер проверяется проще: файл `HEARTBEAT_FILE` должен быть не старше 90 секунд, а бот
+   обновляет его только после записи heartbeat в БД. `unhealthy` появляется после трёх неудачных
+   проверок подряд, то есть до трёх минут после последней записи.
 
 6. Выполнить smoke-проверки без платных автоматических запросов:
 
@@ -146,11 +148,12 @@ EXPECTED_SCHEMA_REVISION=0011_groq_shared_quota ./scripts/restore-smoke.sh "$bac
 PostgreSQL. Данные остаются в volume, но бот на это время теряет соединение: перед шагом 4 его нужно
 остановить командой `docker compose stop app`.
 
-`apscheduler` и `httpx` пишут в лог только предупреждения и ошибки. Каждая успешно записанная
-синхронизация оставляет одну строку `Sync completed` с источником, статусом и числом изменений:
+`apscheduler` и `httpx` пишут в лог только предупреждения и ошибки. Каждая
+синхронизация, в том числе неудачная, оставляет одну строку `Sync finished` с источником и статусом,
+успешная — ещё и с числом изменений:
 
 ```bash
-docker compose logs --since=24h app | grep "Sync completed"
+docker compose logs --since=24h app | grep "Sync finished"
 ```
 
 ## Beta и public mode

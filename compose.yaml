@@ -11,7 +11,8 @@ services:
       POSTGRES_USER: terricon
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-terricon-local}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U terricon -d terricon"]
+      # TCP, not the socket: the image's temporary init server listens only on the socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U terricon -d terricon"]
       interval: 30s
       timeout: 5s
       retries: 3

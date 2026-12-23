@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from typing import Any
 
 import pytest
 from alembic import command
 from alembic.config import Config
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport() -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if report.skipped and os.environ.get("CI"):
+        report.outcome = "failed"
+        report.longrepr = f"Integration tests must not be skipped in CI: {report.longrepr}"
+    return report
 
 
 @contextmanager
@@ -32,8 +41,6 @@ def run_alembic(url: str, operation: Callable[..., Any], *args: object) -> None:
 def migrated_database_url() -> Iterator[str]:
     url = os.environ.get("TEST_DATABASE_URL")
     if not url:
-        if os.environ.get("CI"):
-            pytest.fail("TEST_DATABASE_URL must be configured in CI")
         pytest.skip("TEST_DATABASE_URL is not configured")
 
     run_alembic(url, command.downgrade, "base")

@@ -982,22 +982,27 @@ async def test_filling_event_type_of_existing_events_is_not_a_change(
     assert all(event.revision == 1 for event in events)
 
 
-@pytest.mark.asyncio
-async def test_each_cycle_leaves_one_summary_line(
-    sync_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
-) -> None:
-    _, session_factory = sync_database
+def recording_logger() -> tuple[logging.Logger, list[logging.LogRecord]]:
     records: list[logging.LogRecord] = []
     handler = logging.Handler()
     handler.emit = records.append  # type: ignore[method-assign]
     logger = logging.Logger("sync-test")
     logger.addHandler(handler)
+    return logger, records
+
+
+@pytest.mark.asyncio
+async def test_each_cycle_leaves_one_summary_line(
+    sync_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = sync_database
+    logger, records = recording_logger()
     source = FakeSource(full_payloads(), stage=True)
     service = SyncService(session_factory, source, clock=MutableClock(), logger=logger)
 
     await service.run(SyncTrigger.STARTUP)
 
-    assert [record.getMessage() for record in records] == ["Sync completed"]
+    assert [record.getMessage() for record in records] == ["Sync finished"]
     summary = records[0].__dict__
     assert summary["trigger"] == "startup"
     assert summary["source"] == "stage"
@@ -1007,3 +1012,34 @@ async def test_each_cycle_leaves_one_summary_line(
     assert summary["hidden_events"] == 0
     assert summary["records_seen"] == 6
     assert summary["duration_seconds"] >= 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_step", ["_create_run_audit", "_persist_cycle"])
+async def test_failed_cycle_leaves_one_summary_line(
+    sync_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+    failing_step: str,
+) -> None:
+    _, session_factory = sync_database
+    logger, records = recording_logger()
+    service = SyncService(
+        session_factory,
+        FakeSource(full_payloads(), stage=True),
+        clock=MutableClock(),
+        logger=logger,
+    )
+
+    async def fail(*args: object) -> None:
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(service, failing_step, fail)
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await service.run(SyncTrigger.SCHEDULED)
+
+    summaries = [record for record in records if record.getMessage() == "Sync finished"]
+    assert len(summaries) == 1
+    assert summaries[0].levelno == logging.ERROR
+    assert summaries[0].__dict__["status"] == "failed"
+    assert summaries[0].__dict__["error_code"] == "RuntimeError"
