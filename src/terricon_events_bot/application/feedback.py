@@ -336,8 +336,15 @@ class FeedbackService:
                 if state is None or state.state != "text":
                     return None
                 if "chat_id" not in state.data:
-                    # Left by a version that did not bind reply mode to a chat.
-                    await session.delete(state)
+                    # Left by a version that did not bind reply mode to a chat. "Reply" may
+                    # have replaced the row since it was read: the new mode must survive.
+                    await session.execute(
+                        delete(FsmState).where(
+                            FsmState.user_id == admin_user_id,
+                            FsmState.scope == _ADMIN_REPLY_SCOPE,
+                            ~FsmState.data.has_key("chat_id"),
+                        )
+                    )
                     return None
                 if state.data["chat_id"] != chat_id:
                     return None
@@ -348,17 +355,17 @@ class FeedbackService:
                     else None
                 )
 
-    async def cancel_admin_reply(self, admin_user_id: int) -> bool:
+    async def cancel_admin_reply(self, admin_user_id: int, *, ticket_id: int | None = None) -> bool:
+        """End the reply mode; with ``ticket_id`` only the mode of that ticket."""
+        statement = delete(FsmState).where(
+            FsmState.user_id == admin_user_id,
+            FsmState.scope == _ADMIN_REPLY_SCOPE,
+        )
+        if ticket_id is not None:
+            statement = statement.where(FsmState.data["ticket_id"].as_integer() == ticket_id)
         async with self._session_factory() as session:
             async with session.begin():
-                deleted = await session.scalar(
-                    delete(FsmState)
-                    .where(
-                        FsmState.user_id == admin_user_id,
-                        FsmState.scope == _ADMIN_REPLY_SCOPE,
-                    )
-                    .returning(FsmState.user_id)
-                )
+                deleted = await session.scalar(statement.returning(FsmState.user_id))
                 return deleted is not None
 
     async def complete_admin_reply(

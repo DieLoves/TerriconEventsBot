@@ -392,7 +392,8 @@ class AdminTelegramController:
         if ticket_id is not None:
             ticket = await self._feedback.ticket(ticket_id)
             if ticket is None or ticket.status is TicketStatus.CLOSED:
-                await self._feedback.cancel_admin_reply(current_user.id)
+                # Not a mode started for another ticket in the meantime.
+                await self._feedback.cancel_admin_reply(current_user.id, ticket_id=ticket_id)
                 raise SkipHandler
             if not message.text:
                 await message.answer("Ответ должен быть текстовым сообщением.")

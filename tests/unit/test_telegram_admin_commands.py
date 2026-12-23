@@ -529,7 +529,7 @@ async def test_reply_mode_for_an_unavailable_ticket_is_dropped(
 
     session = await feed_text(dispatcher, "hello")
 
-    feedback.cancel_admin_reply.assert_awaited_once_with(1)
+    feedback.cancel_admin_reply.assert_awaited_once_with(1, ticket_id=7)
     handled.assert_awaited_once_with(PRIVATE_CHAT_ID)
     gateway.send_user_reply.assert_not_awaited()
     assert session.methods == []
@@ -595,6 +595,6 @@ async def test_photo_after_the_ticket_is_gone_is_not_demanded_as_text(tmp_path: 
 
     session = await feed_update(dispatcher, {"message": message})
 
-    feedback.cancel_admin_reply.assert_awaited_once_with(1)
+    feedback.cancel_admin_reply.assert_awaited_once_with(1, ticket_id=7)
     handled.assert_awaited_once_with(PRIVATE_CHAT_ID)
     assert session.methods == []

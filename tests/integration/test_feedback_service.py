@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
-from sqlalchemy import event, func, select, text
+from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.types import Message
+from sqlalchemy import event, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from terricon_events_bot.application.broadcasts import BroadcastService
@@ -15,6 +19,7 @@ from terricon_events_bot.application.feedback import (
     FeedbackRateLimitedError,
     FeedbackService,
     FeedbackStateError,
+    FeedbackTicketView,
 )
 from terricon_events_bot.application.subscriptions import SubscriptionMode, SubscriptionService
 from terricon_events_bot.application.users import UserService
@@ -36,6 +41,7 @@ from terricon_events_bot.infrastructure.models import (
     SubscriptionSettings,
     User,
 )
+from terricon_events_bot.telegram.admin import AdminTelegramController
 
 pytestmark = pytest.mark.postgres
 
@@ -281,3 +287,91 @@ async def test_admin_reply_mode_without_a_chat_is_deleted(
 
     async with session_factory() as session:
         assert await session.scalar(select(func.count()).select_from(FsmState)) == 0
+
+
+async def open_ticket(service: FeedbackService, user_id: int, body: str) -> int:
+    await service.begin(user_id, FeedbackKind.ERROR)
+    await service.set_text(user_id, body)
+    await service.set_photo(user_id, None)
+    return (await service.confirm(user_id)).ticket_id
+
+
+async def wait_until_blocked(session_factory: async_sessionmaker[AsyncSession]) -> None:
+    while True:
+        async with session_factory() as observer:
+            if await observer.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+            ):
+                return
+        await asyncio.sleep(0.02)
+
+
+@pytest.mark.asyncio
+async def test_clearing_an_old_reply_mode_keeps_the_one_that_replaced_it(
+    feedback_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = feedback_database
+    user_id = await add_user(session_factory, 7_100_011)
+    admin_id = await add_user(session_factory, 7_100_012)
+    service = FeedbackService(session_factory)
+    ticket_id = await open_ticket(service, user_id, "Fresh mode")
+    async with session_factory() as session:
+        async with session.begin():
+            session.add(
+                FsmState(user_id=admin_id, scope="admin_reply", state="text", data={"ticket_id": 1})
+            )
+
+    # "Reply" is pressed again: begin_admin_reply has replaced the row, but not committed yet,
+    # so the message handler still reads the old one.
+    async with session_factory() as reply:
+        async with reply.begin():
+            await reply.execute(
+                update(FsmState).values(data={"ticket_id": ticket_id, "chat_id": -100500})
+            )
+            pending = asyncio.create_task(service.pending_admin_reply(admin_id, -100500))
+            await asyncio.wait_for(wait_until_blocked(session_factory), timeout=10)
+    await asyncio.wait_for(pending, timeout=10)
+
+    assert await service.pending_admin_reply(admin_id, -100500) == ticket_id
+
+
+@pytest.mark.asyncio
+async def test_closed_ticket_does_not_reset_a_reply_mode_started_for_another_one(
+    feedback_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = feedback_database
+    user_id = await add_user(session_factory, 7_100_013)
+    admin_id = await add_user(session_factory, 7_100_014)
+
+    class RacingFeedbackService(FeedbackService):
+        """The first ticket is closed, and "Reply" to the second one is pressed, right
+        after the message handler has read the reply mode of the first one."""
+
+        async def ticket(self, ticket_id: int) -> FeedbackTicketView | None:
+            await self.close(ticket_id)
+            view = await super().ticket(ticket_id)
+            await self.begin_admin_reply(admin_id, second, -100500)
+            return view
+
+    service = RacingFeedbackService(session_factory)
+    first = await open_ticket(service, user_id, "First")
+    second = await open_ticket(service, user_id, "Second")
+    await service.begin_admin_reply(admin_id, first, -100500)
+    controller = AdminTelegramController(
+        cast(Any, Mock()),
+        service,
+        *(cast(Any, Mock()) for _ in range(4)),
+        admin_chat_id=-100500,
+    )
+    message = Mock(spec=Message, text="Answer")
+    message.chat = Mock(id=-100500)
+
+    with pytest.raises(SkipHandler):
+        await controller.handle_message(
+            cast(Message, message), User(id=admin_id, telegram_id=7_100_014), True
+        )
+
+    assert await service.pending_admin_reply(admin_id, -100500) == second
