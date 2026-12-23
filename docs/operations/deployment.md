@@ -54,12 +54,14 @@ BACKUP_DIR=/var/backups/terricon-events-bot ./scripts/restore-smoke.sh
 
 ## Ручной rollout
 
-1. Создать backup текущей базы и проверить его восстановление:
+Если в выпуске есть миграции, приложение останавливается до копии и до миграций: иначе всё, что бот
+запишет после копии, пропадёт при откате, а старый код окажется на новой схеме.
+
+1. Пометить образ работающего приложения, чтобы к нему можно было вернуться. Сборка снимает с него
+   имя, и Docker может его удалить:
 
    ```bash
-   export BACKUP_DIR=/var/backups/terricon-events-bot
-   backup_path="$(./scripts/backup.sh)"
-   ./scripts/restore-smoke.sh "$backup_path"
+   docker tag terricon-events-bot-app:latest terricon-events-bot-app:previous
    ```
 
 2. Получить утверждённую версию без переписывания истории:
@@ -71,19 +73,36 @@ BACKUP_DIR=/var/backups/terricon-events-bot ./scripts/restore-smoke.sh
    git rev-parse HEAD
    ```
 
-3. Собрать новый образ, не останавливая текущий контейнер:
+3. Собрать новый образ. Текущий контейнер продолжает работать на старом:
 
    ```bash
    docker compose build
    ```
 
-4. Применить миграции отдельной одноразовой командой:
+4. Если в выпуске есть миграции, остановить приложение. Оно доводит начатое до конца, это занимает
+   до 360 секунд:
+
+   ```bash
+   docker compose stop app
+   ```
+
+5. Создать backup и проверить его восстановление по той ревизии, которая сейчас в базе:
+
+   ```bash
+   export BACKUP_DIR=/var/backups/terricon-events-bot
+   backup_path="$(./scripts/backup.sh)"
+   revision="$(docker compose exec -T db psql --username terricon --dbname terricon \
+     --tuples-only --no-align --command 'SELECT version_num FROM alembic_version')"
+   EXPECTED_SCHEMA_REVISION="$revision" ./scripts/restore-smoke.sh "$backup_path"
+   ```
+
+6. Применить миграции отдельной одноразовой командой:
 
    ```bash
    docker compose run --rm migrate
    ```
 
-5. Пересоздать приложение и проверить состояние:
+7. Пересоздать приложение и проверить состояние:
 
    ```bash
    docker compose up -d --wait app
@@ -97,7 +116,7 @@ BACKUP_DIR=/var/backups/terricon-events-bot ./scripts/restore-smoke.sh
    обновляет его только после записи heartbeat в БД. `unhealthy` появляется после трёх неудачных
    проверок подряд, то есть до трёх минут после последней записи.
 
-6. Выполнить smoke-проверки без платных автоматических запросов:
+8. Выполнить smoke-проверки без платных автоматических запросов:
 
    ```bash
    docker compose run --rm --no-deps app terricon-api-smoke
@@ -145,7 +164,7 @@ EXPECTED_SCHEMA_REVISION=0011_groq_shared_quota ./scripts/restore-smoke.sh "$bac
 ## Проверка здоровья и логи (этап 1 версии 2.0)
 
 В `compose.yaml` изменён healthcheck сервиса `db`, поэтому первая выкатка пересоздаст контейнер
-PostgreSQL. Данные остаются в volume, но бот на это время теряет соединение: перед шагом 4 его нужно
+PostgreSQL. Данные остаются в volume, но бот на это время теряет соединение: до миграций его нужно
 остановить командой `docker compose stop app`.
 
 `apscheduler` и `httpx` пишут в лог только предупреждения и ошибки. Каждая
@@ -180,70 +199,146 @@ EXPECTED_SCHEMA_REVISION=0012_hybrid_source ./scripts/restore-smoke.sh "$backup_
 
 Downgrade ничего не делает — подписки по умолчанию неотличимы от выбранных вручную.
 
-## Защита от неполного ответа сайта (этап 2 версии 2.0)
+## Выкатка этапа 2 версии 2.0
 
-Миграция `0014_mass_missing` добавляет в `sync_state` списки `suspected_missing_ids` и
-`confirmed_missing_ids`. Backup перед ней проверяется по прежней ревизии:
+Production переходит с ревизии `0013_default_subscriptions` сразу на `0018_hidden_at`, одним запуском
+миграций. Старый код не запускается на новой схеме, поэтому откат — это восстановление копии из шага 5
+и образ из шага 2. Команды выполняются по порядку из корня репозитория, в одной сессии shell.
 
-```bash
-EXPECTED_SCHEMA_REVISION=0013_default_subscriptions ./scripts/restore-smoke.sh "$backup_path"
-```
+1. Проверить, что нет незавершённых рассылок. У рассылки на двух языках, которую прежняя версия успела
+   отправить частично, язык получателя не записан, и продолжение может прийти на другом языке:
 
-Миграция `0015_active_batch_key` оставляет `batch_key` уникальным только среди неотправленных
-пакетов (`pending`, `retry_wait`, `processing`). Backup перед ней проверяется по ревизии
-`0014_mass_missing`:
+   ```bash
+   docker compose exec -T db psql --username terricon --dbname terricon \
+     --command "SELECT id, status FROM broadcasts WHERE status IN ('ready', 'running')"
+   ```
 
-```bash
-EXPECTED_SCHEMA_REVISION=0014_mass_missing ./scripts/restore-smoke.sh "$backup_path"
-```
+   Если строки есть, подождать их завершения и повторить запрос. Новые рассылки до конца выкатки не
+   создавать.
 
-Её downgrade дописывает номер строки к повторяющимся ключам старых пакетов и ничего не удаляет.
+2. Пометить текущий образ **до** сборки. `docker compose build` переносит имя на новый образ, и
+   Docker может удалить старый: на этапе 1 так и случилось:
 
-Миграция `0016_skipped_delivery` добавляет статус `skipped` для уведомлений, которые устарели до
-отправки. Backup перед ней проверяется по ревизии `0015_active_batch_key`:
+   ```bash
+   docker compose images app
+   docker tag terricon-events-bot-app:latest terricon-events-bot-app:pre-stage2
+   docker image inspect --format '{{.Id}}' terricon-events-bot-app:pre-stage2
+   ```
 
-```bash
-EXPECTED_SCHEMA_REVISION=0015_active_batch_key ./scripts/restore-smoke.sh "$backup_path"
-```
+   Короткий `IMAGE ID` в первом выводе должен быть началом ID в последнем: помечен образ, на котором
+   бот работает сейчас.
 
-Она фиксирует предыдущие миграции того же запуска отдельной транзакцией: при сбое после неё база
-остаётся на последней выполненной ревизии, повторный `upgrade head` продолжит с этого места.
-Уведомления, собранные прежней версией, отправляются без изменений. Прежняя версия не умеет
-отправлять пакеты, созданные новой, поэтому откат — восстановление дампа. Downgrade превращает
-`skipped` в `sent`, чтобы прежняя версия не отправила их и не посчитала ошибкой.
+3. Получить утверждённую версию и собрать образы. Бот пока работает на старом:
 
-Миграция `0017_broadcast_locale` добавляет в `broadcast_deliveries` язык получателя. Backup перед
-ней проверяется по ревизии `0016_skipped_delivery`:
+   ```bash
+   git fetch origin
+   git switch main
+   git pull --ff-only origin main
+   git rev-parse HEAD
+   docker compose build
+   ```
 
-```bash
-EXPECTED_SCHEMA_REVISION=0016_skipped_delivery ./scripts/restore-smoke.sh "$backup_path"
-```
+4. Остановить приложение, это занимает до 360 секунд, и повторить запрос из шага 1:
 
-Язык записывается при первой попытке доставки. У доставок, начатых прежней версией, он пуст и
-берётся из профиля при следующей попытке. Downgrade удаляет только эту колонку.
+   ```bash
+   docker compose stop app
+   ```
 
-Миграция `0018_hidden_at` добавляет в `events` время скрытия. Backup перед ней проверяется по
-ревизии `0017_broadcast_locale`:
+   Если рассылка всё же началась, вернуть прежний контейнер командой `docker compose start app`,
+   дождаться её конца и остановить приложение снова.
 
-```bash
-EXPECTED_SCHEMA_REVISION=0017_broadcast_locale ./scripts/restore-smoke.sh "$backup_path"
-```
+5. Создать копию в отдельном каталоге, где её не вытеснит ротация из семи файлов, и проверить её по
+   прежней ревизии:
 
-Уже скрытые события получают время последней записи об отмене, а без неё — время последнего
-изменения строки. Скрытое до своего начала считается отменённым и пропадает из архива. Downgrade
-удаляет только эту колонку.
+   ```bash
+   export BACKUP_DIR="$PWD/backups/pre-stage2"
+   backup_path="$(./scripts/backup.sh)"
+   EXPECTED_SCHEMA_REVISION=0013_default_subscriptions ./scripts/restore-smoke.sh "$backup_path"
+   ```
 
-Синхронизация по умолчанию идёт раз в 2 часа, но значение из боевого `.env` важнее значения по
-умолчанию. При выкатке, после миграции и до пересоздания приложения (шаг 5), изменить в `.env`
-строку на `SYNC_INTERVAL_HOURS=2`. С версией без этой защиты интервал не уменьшать: после
-неполного ответа она скрывает события и рассылает отмены, и при 2 часах это случится втрое быстрее.
+   Дальше идти только после строки `Restore smoke OK`.
+
+6. Применить миграции `0014`–`0018`:
+
+   ```bash
+   docker compose run --rm migrate
+   ```
+
+   `0016_skipped_delivery` фиксирует предыдущие миграции отдельной транзакцией. При сбое после неё база
+   остаётся на последней выполненной ревизии, и повтор этой же команды продолжит с неё.
+
+7. С согласия владельца записать в `.env` строку `SYNC_INTERVAL_HOURS=2`. Значение из `.env` важнее
+   значения по умолчанию. Прежнее значение запомнить: оно понадобится при откате.
+
+8. Запустить приложение и проверить его:
+
+   ```bash
+   docker compose up -d --wait app
+   docker compose ps
+   docker compose exec -T app terricon-healthcheck
+   docker compose run --rm --no-deps app terricon-api-smoke
+   docker compose logs --since=10m app
+   ```
+
+   В Telegram проверить `/start`, каталог, архив, `/admin` и `/status`.
+
+Уведомления, собранные прежней версией, отправляются без изменений. Уже скрытые события получают время
+последней записи об отмене, а без неё — время последнего изменения строки. Скрытое до своего начала
+считается отменённым и пропадает из архива.
+
+### Откат этапа 2
+
+Пока шаг 6 не запускался, база не изменилась: достаточно `docker compose start app`, он запустит прежний
+контейнер на прежнем образе. Если миграции запускались, даже неудачно:
+
+1. Остановить приложение и сохранить копию неудачного состояния для разбора:
+
+   ```bash
+   docker compose stop app
+   BACKUP_DIR="$PWD/backups/failed-stage2" ./scripts/backup.sh
+   ```
+
+2. Пересоздать базу и восстановить в неё копию из шага 5. Volume при этом не удаляется:
+
+   ```bash
+   backup_path="$(ls -1 "$PWD"/backups/pre-stage2/terricon-*.dump | tail -n 1)"
+   docker compose exec -T db dropdb --username terricon --force terricon
+   docker compose exec -T db createdb --username terricon terricon
+   docker compose exec -T db pg_restore --exit-on-error --no-owner --no-privileges \
+     --username terricon --dbname terricon <"$backup_path"
+   docker compose exec -T db psql --username terricon --dbname terricon \
+     --tuples-only --no-align --command 'SELECT version_num FROM alembic_version'
+   ```
+
+   Последняя команда должна вывести `0013_default_subscriptions`.
+
+3. Вернуть в `.env` прежнее значение `SYNC_INTERVAL_HOURS`. Прежняя версия после неполного ответа сайта
+   скрывает события и рассылает отмены, и при 2 часах это случится быстрее.
+
+4. Запустить помеченный образ. `--no-deps` обязателен: без него Compose сначала выполнит `migrate` из
+   нового образа и снова обновит схему:
+
+   ```bash
+   docker tag terricon-events-bot-app:pre-stage2 terricon-events-bot-app:latest
+   docker compose up -d --no-build --no-deps --wait app
+   docker compose exec -T app terricon-healthcheck
+   ```
+
+Всё, что записано после копии, теряется: новые пользователи, подписки, обращения и отметки об отправке.
+Поэтому сообщения, отправленные после копии, могут прийти ещё раз.
+
+## Массовое пропадание событий
 
 Если из полного ответа `eventsByStage` разом пропало не меньше 5 и больше 10% доступных событий, бот
 ничего не скрывает и один раз присылает предупреждение `source_mass_missing` с их числом:
 
 - сбой сайта: делать ничего не нужно, предупреждение закроет первый обычный полный цикл;
 - события действительно удалены: проверить сайт и отправить боту команду из предупреждения,
-  `/confirm_missing N`, где `N` — число событий. Если с тех пор набор изменился или число не указано,
-  бот ничего не подтвердит и назовёт текущее число и точную команду. Подтверждённые события
-  скрываются по обычному правилу, после двух учтённых пропусков, и подписчики получают отмену.
-  Если событие снова появится в основном или резервном источнике, его подтверждение снимается.
+  `/confirm_missing <код>`. Код вычислен по набору пропавших событий. Если с тех пор набор изменился
+  или код не указан, бот ничего не подтвердит и назовёт текущее число и точную команду.
+  Подтверждённые события скрываются по обычному правилу, после двух учтённых пропусков, и
+  подписчики получают отмену. Если событие снова появится в основном или резервном источнике, оно
+  уходит из набора, а его подтверждение снимается.
+
+Предупреждение приходит один раз, а набор потом может измениться. Пока события удерживаются, `/status`
+показывает их текущее число и команду.
