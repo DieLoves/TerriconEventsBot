@@ -150,12 +150,12 @@ def build_foundation(settings: Settings, project_root: Path) -> Foundation:
     )
     outbox_service = OutboxService(
         session_factory,
-        digest_renderer,
         quiet_hours,
     )
     delivery_worker = DeliveryWorker(
         session_factory,
         AiogramTelegramGateway(bot),
+        digest_renderer,
         quiet_hours,
     )
     catalog_query = CatalogQuery(

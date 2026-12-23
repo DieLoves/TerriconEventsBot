@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import hashlib
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from typing import Any, Protocol
 from uuid import uuid4
@@ -22,6 +22,7 @@ from terricon_events_bot.domain.enums import (
     Locale,
     NotificationType,
 )
+from terricon_events_bot.domain.event_changes import merge_diffs
 from terricon_events_bot.domain.event_kinds import (
     KIND_ICONS,
     PROGRAM_KINDS,
@@ -57,6 +58,11 @@ _DEFAULT_LEASE = timedelta(minutes=5)
 # How long a change of a known event waits for its reclassification.
 _CLASSIFICATION_WAIT = timedelta(minutes=30)
 _INSERT_BATCH_SIZE = 1000
+# Payload of a batch whose digest has not been assembled yet. An assembled payload has no
+# such key, like the ready batches queued before digests were assembled at sending.
+_UNASSEMBLED = {"version": 1, "assembled": False}
+# Deliveries in these states need nothing more from their batch.
+_CLOSED_DELIVERY = (DeliveryStatus.SENT, DeliveryStatus.SKIPPED)
 
 
 class Clock(Protocol):
@@ -127,6 +133,8 @@ class DigestEntry:
     changed_fields: tuple[str, ...]
     url: str | None = None
     event_type: str | None = None
+    # Merged {field: {"old": ..., "new": ...}} behind changed_fields; not displayed yet.
+    changes: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +166,7 @@ class DeliveryBatchResult:
     retrying: int
     failed: int
     blocked: int
+    skipped: int
 
 
 class DigestRenderer:
@@ -284,17 +293,48 @@ def _truncate_telegram(value: str, limit: int) -> str:
     return value.encode("utf-16-le")[: limit * 2].decode("utf-16-le", errors="ignore")
 
 
+def _local_day_start(now: datetime, timezone: ZoneInfo) -> datetime:
+    return datetime.combine(now.astimezone(timezone).date(), time.min, timezone)
+
+
+def _is_unassembled(payload: Mapping[str, Any]) -> bool:
+    return payload.get("assembled") is False
+
+
+def digest_entry_type(
+    notification_types: Collection[NotificationType],
+    changes: Mapping[str, Mapping[str, object]],
+    *,
+    is_available: bool,
+    starts_at: datetime,
+    now: datetime,
+    day_start: datetime,
+) -> NotificationType | None:
+    """Choose what a digest says about an event now; None when its deliveries are outdated.
+
+    ``changes`` are the merged changes of the batch, see ``merge_diffs``.
+    """
+    if NotificationType.NEW_EVENT in notification_types:
+        return NotificationType.NEW_EVENT if is_available and starts_at >= day_start else None
+    if starts_at <= now or not changes:
+        return None
+    became_unavailable = changes.get("is_available", {}).get("new") is False
+    if is_available:
+        return None if became_unavailable else NotificationType.IMPORTANT_CHANGE
+    if became_unavailable and NotificationType.CANCELLATION in notification_types:
+        return NotificationType.CANCELLATION
+    return None
+
+
 class OutboxService:
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
-        renderer: DigestRenderer,
         quiet_hours: QuietHours,
         *,
         clock: Clock | None = None,
     ) -> None:
         self._session_factory = session_factory
-        self._renderer = renderer
         self._quiet_hours = quiet_hours
         self._clock = clock or SystemClock()
 
@@ -406,8 +446,7 @@ class OutboxService:
         self, session: AsyncSession, event_ids: set[int], now: datetime
     ) -> tuple[set[int], set[int]]:
         """Return events whose local day has ended and events that have started."""
-        timezone = self._quiet_hours.timezone
-        today_start = datetime.combine(now.astimezone(timezone).date(), time.min, timezone)
+        today_start = _local_day_start(now, self._quiet_hours.timezone)
         rows = (
             await session.execute(
                 select(Event.id, Event.starts_at).where(
@@ -508,6 +547,7 @@ class OutboxService:
                 await session.scalars(
                     select(NotificationOutbox)
                     .where(
+                        NotificationOutbox.user_id == user_id,
                         or_(
                             NotificationOutbox.batch_key == batch_key,
                             NotificationOutbox.batch_key.startswith(f"{batch_key}:"),
@@ -523,8 +563,16 @@ class OutboxService:
                     .with_for_update()
                 )
             ).all()
-            outbox = next((item for item in active if item.status is DeliveryStatus.PENDING), None)
-            # A batch already being sent may be partly delivered: leave it alone.
+            # Only a batch that is still to be assembled can take new deliveries: the parts
+            # of an assembled one never change.
+            outbox = next(
+                (
+                    item
+                    for item in active
+                    if item.status is DeliveryStatus.PENDING and _is_unassembled(item.payload)
+                ),
+                None,
+            )
             if outbox is None and any(item.batch_key == batch_key for item in active):
                 batch_key = f"{batch_key}:{pending_ids[0]}"
         else:
@@ -540,7 +588,7 @@ class OutboxService:
                 batch_id=uuid4(),
                 batch_key=batch_key,
                 status=DeliveryStatus.PENDING,
-                payload={"version": 1, "chunks": []},
+                payload=dict(_UNASSEMBLED),
                 available_at=available_at,
             )
             session.add(outbox)
@@ -550,105 +598,7 @@ class OutboxService:
             .where(NotificationDelivery.id.in_(pending_ids))
             .values(outbox_id=outbox.id)
         )
-        entries = await self._digest_entries(session, outbox.id, user.locale)
-        chunks = self._renderer.render(entries, user.locale)
-        if not chunks:
-            raise RuntimeError("Outbox digest cannot be empty")
-        outbox.payload = {
-            "version": 1,
-            "locale": user.locale.value,
-            "chunks": [
-                {
-                    "text": chunk.text,
-                    "delivery_ids": list(chunk.delivery_ids),
-                    "buttons": [[button.event_id, button.label] for button in chunk.buttons],
-                }
-                for chunk in chunks
-            ],
-        }
         return created
-
-    @staticmethod
-    async def _digest_entries(
-        session: AsyncSession, outbox_id: int, locale: Locale
-    ) -> tuple[DigestEntry, ...]:
-        rows = (
-            await session.execute(
-                select(
-                    NotificationDelivery.id,
-                    NotificationDelivery.event_id,
-                    NotificationDelivery.event_revision,
-                    NotificationDelivery.notification_type,
-                    DomainChange.change_data,
-                    Event.starts_at,
-                    Event.registration_url,
-                    Event.recording_url,
-                    Event.event_type,
-                )
-                .join(DomainChange, DomainChange.id == NotificationDelivery.domain_change_id)
-                .join(Event, Event.id == NotificationDelivery.event_id)
-                .where(NotificationDelivery.outbox_id == outbox_id)
-                .order_by(NotificationDelivery.event_id, NotificationDelivery.event_revision)
-            )
-        ).all()
-        event_ids = sorted({row.event_id for row in rows})
-        localizations = (
-            (
-                await session.scalars(
-                    select(EventLocalization).where(EventLocalization.event_id.in_(event_ids))
-                )
-            ).all()
-            if event_ids
-            else []
-        )
-        titles: dict[int, dict[Locale, str]] = defaultdict(dict)
-        details_urls: dict[int, dict[Locale, str | None]] = defaultdict(dict)
-        for localization in localizations:
-            titles[localization.event_id][localization.locale] = localization.title
-            details_urls[localization.event_id][localization.locale] = localization.details_url
-        grouped: dict[int, list[Any]] = defaultdict(list)
-        for row in rows:
-            grouped[row.event_id].append(row)
-        entries: list[DigestEntry] = []
-        priority = {
-            NotificationType.IMPORTANT_CHANGE: 1,
-            NotificationType.NEW_EVENT: 2,
-            NotificationType.CANCELLATION: 3,
-        }
-        for event_id, event_rows in grouped.items():
-            selected = max(
-                event_rows,
-                key=lambda row: (priority[row.notification_type], row.event_revision),
-            )
-            localized = titles[event_id]
-            title = localized.get(locale) or localized.get(Locale.RU) or localized.get(Locale.KZ)
-            details = details_urls[event_id]
-            details_url = details.get(locale) or details.get(Locale.RU) or details.get(Locale.KZ)
-            entries.append(
-                DigestEntry(
-                    event_id=event_id,
-                    delivery_ids=tuple(row.id for row in event_rows),
-                    notification_type=selected.notification_type,
-                    title=title or f"Event {event_id}",
-                    starts_at=selected.starts_at,
-                    changed_fields=tuple(sorted(selected.change_data)),
-                    url=(
-                        registration_link(selected.registration_url, details_url)
-                        or normalize_http_url(selected.recording_url or "")
-                    ),
-                    event_type=selected.event_type,
-                )
-            )
-        return tuple(
-            sorted(
-                entries,
-                key=lambda item: (
-                    item.notification_type is not NotificationType.NEW_EVENT,
-                    item.starts_at,
-                    item.event_id,
-                ),
-            )
-        )
 
     def _now(self) -> datetime:
         now = self._clock.now()
@@ -662,6 +612,7 @@ class DeliveryWorker:
         self,
         session_factory: async_sessionmaker[AsyncSession],
         gateway: TelegramGateway,
+        renderer: DigestRenderer,
         quiet_hours: QuietHours,
         *,
         clock: Clock | None = None,
@@ -671,6 +622,7 @@ class DeliveryWorker:
             raise ValueError("Delivery lease must be positive")
         self._session_factory = session_factory
         self._gateway = gateway
+        self._renderer = renderer
         self._quiet_hours = quiet_hours
         self._clock = clock or SystemClock()
         self._lease = lease
@@ -689,6 +641,7 @@ class DeliveryWorker:
             retrying=counts["retrying"],
             failed=counts["failed"],
             blocked=counts["blocked"],
+            skipped=counts["skipped"],
         )
 
     async def _claim(self, limit: int) -> tuple[int, ...]:
@@ -737,7 +690,7 @@ class DeliveryWorker:
                         update(NotificationDelivery)
                         .where(
                             NotificationDelivery.outbox_id == outbox.id,
-                            NotificationDelivery.status != DeliveryStatus.SENT,
+                            NotificationDelivery.status.not_in(_CLOSED_DELIVERY),
                         )
                         .values(
                             status=DeliveryStatus.PROCESSING,
@@ -747,6 +700,8 @@ class DeliveryWorker:
                 return tuple(row.id for row in rows)
 
     async def _deliver(self, outbox_id: int) -> str:
+        if await self._assemble(outbox_id):
+            return "skipped"
         async with self._session_factory() as session:
             outbox = await session.get(NotificationOutbox, outbox_id)
             if outbox is None or outbox.status is not DeliveryStatus.PROCESSING:
@@ -772,12 +727,157 @@ class DeliveryWorker:
                     await self._block_user(outbox.user_id, error.code)
                     return "blocked"
                 if error.transient:
-                    await self._retry(outbox_id, error)
-                    return "retrying"
+                    return "retrying" if await self._retry(outbox_id, error) else "failed"
                 await self._fail(outbox_id, error.code)
                 return "failed"
             await self._ack_chunk(outbox_id, message_id, chunk.delivery_ids)
         return "sent" if await self._complete(outbox_id) else "failed"
+
+    async def _assemble(self, outbox_id: int) -> bool:
+        """Freeze the parts of a claimed batch before its first message.
+
+        Commits on its own, so an interrupted sending resumes with the same parts and
+        language. Returns True when nothing is worth sending and the batch was closed.
+        """
+        now = self._now()
+        async with self._session_factory() as session:
+            async with session.begin():
+                outbox = await session.get(NotificationOutbox, outbox_id, with_for_update=True)
+                if (
+                    outbox is None
+                    or outbox.status is not DeliveryStatus.PROCESSING
+                    or not _is_unassembled(outbox.payload)
+                ):
+                    return False
+                locale = (
+                    await session.scalars(select(User.locale).where(User.id == outbox.user_id))
+                ).one()
+                entries = await self._digest_entries(session, outbox_id, locale, now)
+                shown_ids = [item for entry in entries for item in entry.delivery_ids]
+                await session.execute(
+                    update(NotificationDelivery)
+                    .where(
+                        NotificationDelivery.outbox_id == outbox_id,
+                        NotificationDelivery.id.not_in(shown_ids),
+                    )
+                    .values(status=DeliveryStatus.SKIPPED)
+                )
+                if not entries:
+                    outbox.status = DeliveryStatus.SKIPPED
+                    outbox.locked_at = None
+                    return True
+                outbox.payload = {
+                    "version": 1,
+                    "locale": locale.value,
+                    "chunks": [
+                        {
+                            "text": chunk.text,
+                            "delivery_ids": list(chunk.delivery_ids),
+                            "buttons": [
+                                [button.event_id, button.label] for button in chunk.buttons
+                            ],
+                        }
+                        for chunk in self._renderer.render(entries, locale)
+                    ],
+                }
+                return False
+
+    async def _digest_entries(
+        self, session: AsyncSession, outbox_id: int, locale: Locale, now: datetime
+    ) -> tuple[DigestEntry, ...]:
+        """Describe the events of the batch as they are now, without the outdated ones."""
+        rows = (
+            await session.execute(
+                select(
+                    NotificationDelivery.id,
+                    NotificationDelivery.event_id,
+                    NotificationDelivery.notification_type,
+                    DomainChange.change_data,
+                    Event.starts_at,
+                    Event.is_available,
+                    Event.registration_url,
+                    Event.recording_url,
+                    Event.event_type,
+                )
+                .join(DomainChange, DomainChange.id == NotificationDelivery.domain_change_id)
+                .join(Event, Event.id == NotificationDelivery.event_id)
+                .where(NotificationDelivery.outbox_id == outbox_id)
+                .order_by(
+                    NotificationDelivery.event_id,
+                    NotificationDelivery.event_revision,
+                    NotificationDelivery.id,
+                )
+            )
+        ).all()
+        event_ids = sorted({row.event_id for row in rows})
+        localizations = (
+            (
+                await session.scalars(
+                    select(EventLocalization).where(EventLocalization.event_id.in_(event_ids))
+                )
+            ).all()
+            if event_ids
+            else []
+        )
+        titles: dict[int, dict[Locale, str]] = defaultdict(dict)
+        details_urls: dict[int, dict[Locale, str | None]] = defaultdict(dict)
+        for localization in localizations:
+            titles[localization.event_id][localization.locale] = localization.title
+            details_urls[localization.event_id][localization.locale] = localization.details_url
+        grouped: dict[int, list[Any]] = defaultdict(list)
+        for row in rows:
+            grouped[row.event_id].append(row)
+        entries: list[DigestEntry] = []
+        day_start = _local_day_start(now, self._quiet_hours.timezone)
+        for event_id, event_rows in grouped.items():
+            event = event_rows[0]
+            types = {row.notification_type for row in event_rows}
+            # A new event is announced with its current data, whatever changed since.
+            changes = (
+                {}
+                if NotificationType.NEW_EVENT in types
+                else merge_diffs(row.change_data for row in event_rows)
+            )
+            entry_type = digest_entry_type(
+                types,
+                changes,
+                is_available=event.is_available,
+                starts_at=event.starts_at,
+                now=now,
+                day_start=day_start,
+            )
+            if entry_type is None:
+                continue
+            localized = titles[event_id]
+            title = localized.get(locale) or localized.get(Locale.RU) or localized.get(Locale.KZ)
+            details = details_urls[event_id]
+            details_url = details.get(locale) or details.get(Locale.RU) or details.get(Locale.KZ)
+            entries.append(
+                DigestEntry(
+                    event_id=event_id,
+                    delivery_ids=tuple(row.id for row in event_rows),
+                    notification_type=entry_type,
+                    title=title or f"Event {event_id}",
+                    starts_at=event.starts_at,
+                    changed_fields=tuple(changes),
+                    url=(
+                        registration_link(event.registration_url, details_url)
+                        or normalize_http_url(event.recording_url or "")
+                    ),
+                    event_type=event.event_type,
+                    changes=changes,
+                )
+            )
+        return tuple(
+            sorted(
+                entries,
+                key=lambda item: (
+                    item.notification_type is not NotificationType.NEW_EVENT,
+                    item.starts_at,
+                    item.event_id,
+                ),
+            )
+        )
 
     @staticmethod
     def _payload_chunks(payload: Mapping[str, Any]) -> tuple[DigestChunk, ...]:
@@ -852,7 +952,7 @@ class DeliveryWorker:
                 remaining = await session.scalar(
                     select(NotificationDelivery.id).where(
                         NotificationDelivery.outbox_id == outbox_id,
-                        NotificationDelivery.status != DeliveryStatus.SENT,
+                        NotificationDelivery.status.not_in(_CLOSED_DELIVERY),
                     )
                 )
                 if remaining is not None:
@@ -863,7 +963,7 @@ class DeliveryWorker:
                         update(NotificationDelivery)
                         .where(
                             NotificationDelivery.outbox_id == outbox_id,
-                            NotificationDelivery.status != DeliveryStatus.SENT,
+                            NotificationDelivery.status.not_in(_CLOSED_DELIVERY),
                         )
                         .values(
                             status=DeliveryStatus.FAILED,
@@ -877,13 +977,14 @@ class DeliveryWorker:
                 outbox.last_error_code = None
                 return True
 
-    async def _retry(self, outbox_id: int, error: TelegramSendError) -> None:
+    async def _retry(self, outbox_id: int, error: TelegramSendError) -> bool:
         now = self._now()
         async with self._session_factory() as session:
             async with session.begin():
                 outbox = await session.get(NotificationOutbox, outbox_id, with_for_update=True)
-                if outbox is None:
-                    return
+                # The batch may have been blocked while Telegram was answering.
+                if outbox is None or outbox.status is not DeliveryStatus.PROCESSING:
+                    return False
                 backoff = timedelta(seconds=min(30 * (2 ** min(outbox.attempts - 1, 7)), 3600))
                 delay = max(backoff, error.retry_after or timedelta())
                 next_attempt = now + delay
@@ -903,6 +1004,7 @@ class DeliveryWorker:
                         last_error_code=error.code,
                     )
                 )
+                return True
 
     async def _fail(self, outbox_id: int, code: str) -> None:
         async with self._session_factory() as session:
@@ -917,7 +1019,7 @@ class DeliveryWorker:
                     update(NotificationDelivery)
                     .where(
                         NotificationDelivery.outbox_id == outbox_id,
-                        NotificationDelivery.status != DeliveryStatus.SENT,
+                        NotificationDelivery.status.not_in(_CLOSED_DELIVERY),
                     )
                     .values(status=DeliveryStatus.FAILED, last_error_code=code[:128])
                 )

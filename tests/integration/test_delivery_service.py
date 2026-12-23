@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import cast
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -30,6 +31,7 @@ from terricon_events_bot.domain.enums import (
     CategorySlug,
     ClassificationStatus,
     DeliveryStatus,
+    EventState,
     Locale,
     NotificationType,
     SourceTheme,
@@ -112,20 +114,23 @@ async def delivery_database(
 def outbox_service(
     session_factory: async_sessionmaker[AsyncSession],
     clock: FrozenClock,
+) -> OutboxService:
+    return OutboxService(session_factory, QUIET_HOURS, clock=cast(Clock, clock))
+
+
+def delivery_worker(
+    session_factory: async_sessionmaker[AsyncSession],
+    gateway: FakeGateway,
+    clock: FrozenClock,
     *,
     text_limit: int = 4000,
-) -> OutboxService:
+) -> DeliveryWorker:
     renderer = DigestRenderer(
         LocalizationCatalog.load(PROJECT_ROOT / "locales"),
         timezone=ALMATY,
         text_limit=text_limit,
     )
-    return OutboxService(
-        session_factory,
-        renderer,
-        QUIET_HOURS,
-        clock=cast(Clock, clock),
-    )
+    return DeliveryWorker(session_factory, gateway, renderer, QUIET_HOURS, clock=cast(Clock, clock))
 
 
 async def add_user(
@@ -729,11 +734,16 @@ async def test_quiet_hours_merge_changes_and_deduplicate_event_in_one_batch(
     assert second.outboxes == 0
     assert len(outboxes) == 1
     assert outboxes[0].available_at == datetime(2030, 1, 2, 4, tzinfo=UTC)
-    assert len(deliveries) == 2
-    chunks = outboxes[0].payload["chunks"]
-    assert len(chunks) == 1
-    assert chunks[0]["text"].count("Night event") == 1
-    assert sorted(chunks[0]["delivery_ids"]) == sorted(item.id for item in deliveries)
+    assert [item.outbox_id for item in deliveries] == [outboxes[0].id] * 2
+    assert outboxes[0].payload == {"version": 1, "assembled": False}
+
+    clock.current = outboxes[0].available_at
+    gateway = FakeGateway()
+    await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    ((_, message),) = gateway.calls
+    assert message.count("Night event") == 1
+    assert await delivery_statuses(session_factory) == [DeliveryStatus.SENT] * 2
 
 
 async def add_new_event_change(
@@ -787,7 +797,8 @@ async def test_finished_night_batch_does_not_block_new_ones(
     _, session_factory = delivery_database
     first = await add_user(session_factory, 4100020, SubscriptionMode.ALL)
     second = await add_user(session_factory, 4100021, SubscriptionMode.ALL)
-    service = outbox_service(session_factory, FrozenClock(datetime(2030, 1, 1, 18, tzinfo=UTC)))
+    clock = FrozenClock(datetime(2030, 1, 1, 18, tzinfo=UTC))
+    service = outbox_service(session_factory, clock)
     await add_new_event_change(session_factory, 5100401, "Before")
     await service.materialize()
     await set_outbox_status(session_factory, first, status)
@@ -796,14 +807,20 @@ async def test_finished_night_batch_does_not_block_new_ones(
     result = await service.materialize()
 
     old, new = await user_outboxes(session_factory, first)
-    (merged,) = await user_outboxes(session_factory, second)
+    (_,) = await user_outboxes(session_factory, second)
     assert result.outboxes == 1
     assert old.status is status
     assert new.status is DeliveryStatus.PENDING
     assert new.batch_key == old.batch_key
-    assert "After" in new.payload["chunks"][0]["text"]
-    assert "Before" not in new.payload["chunks"][0]["text"]
-    assert "After" in merged.payload["chunks"][0]["text"]
+
+    clock.current = new.available_at
+    gateway = FakeGateway()
+    await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    messages = dict(gateway.calls)
+    assert len(gateway.calls) == 2
+    assert "After" in messages[4100020] and "Before" not in messages[4100020]
+    assert "After" in messages[4100021] and "Before" in messages[4100021]
 
 
 @pytest.mark.parametrize("status", [DeliveryStatus.RETRY_WAIT, DeliveryStatus.PROCESSING])
@@ -814,7 +831,8 @@ async def test_night_batch_already_in_sending_gets_no_new_deliveries(
 ) -> None:
     _, session_factory = delivery_database
     user_id = await add_user(session_factory, 4100022, SubscriptionMode.ALL)
-    service = outbox_service(session_factory, FrozenClock(datetime(2030, 1, 1, 18, tzinfo=UTC)))
+    clock = FrozenClock(datetime(2030, 1, 1, 18, tzinfo=UTC))
+    service = outbox_service(session_factory, clock)
     await add_new_event_change(session_factory, 5100411, "First")
     await service.materialize()
     await set_outbox_status(session_factory, user_id, status)
@@ -830,8 +848,17 @@ async def test_night_batch_already_in_sending_gets_no_new_deliveries(
     assert old.payload == before.payload
     assert new.status is DeliveryStatus.PENDING
     assert new.available_at == old.available_at
-    text_ = new.payload["chunks"][0]["text"]
-    assert "Second" in text_ and "Third" in text_ and "First" not in text_
+
+    clock.current = new.available_at
+    gateway = FakeGateway()
+    await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    first_message, second_message = sorted(
+        (message for _, message in gateway.calls), key=lambda message: "First" not in message
+    )
+    assert "First" in first_message
+    assert "Second" not in first_message and "Third" not in first_message
+    assert "Second" in second_message and "Third" in second_message
 
 
 @pytest.mark.parametrize(
@@ -849,7 +876,7 @@ async def test_worker_claims_nothing_during_quiet_hours(
     await outbox_service(session_factory, clock).materialize()
     await set_outbox_status(session_factory, user_id, status)
     gateway = FakeGateway()
-    worker = DeliveryWorker(session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock))
+    worker = delivery_worker(session_factory, gateway, clock)
 
     for night in (
         datetime(2030, 1, 1, 17, tzinfo=UTC),  # 22:00 Almaty
@@ -887,12 +914,10 @@ async def test_batch_started_before_quiet_hours_is_sent_to_the_end(
     clock = FrozenClock(datetime(2030, 1, 1, 16, 59, tzinfo=UTC))  # 21:59 Almaty
     for offset, letter in enumerate(("A", "B")):
         await add_new_event_change(session_factory, 5100431 + offset, letter * 60)
-    await outbox_service(session_factory, clock, text_limit=130).materialize()
+    await outbox_service(session_factory, clock).materialize()
     gateway = AdvancingGateway(clock)
 
-    result = await DeliveryWorker(
-        session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock)
-    ).run_batch()
+    result = await delivery_worker(session_factory, gateway, clock, text_limit=130).run_batch()
 
     assert result.sent == 1
     assert len(gateway.calls) == 2
@@ -921,9 +946,9 @@ async def test_worker_resumes_after_transient_failure_without_resending_acked_ch
             NotificationType.NEW_EVENT,
             new_categories=(CategorySlug.OTHER,),
         )
-    await outbox_service(session_factory, clock, text_limit=90).materialize()
+    await outbox_service(session_factory, clock).materialize()
     gateway = FakeGateway([101, TelegramSendError("network", transient=True), 102])
-    worker = DeliveryWorker(session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock))
+    worker = delivery_worker(session_factory, gateway, clock, text_limit=90)
 
     first = await worker.run_batch()
     clock.advance(timedelta(minutes=1))
@@ -996,11 +1021,8 @@ async def test_forbidden_deactivates_user_and_closes_all_pending_delivery(
                 )
             )
             broadcast_id = broadcast.id
-    worker = DeliveryWorker(
-        session_factory,
-        FakeGateway([TelegramSendError("forbidden", blocked=True)]),
-        QUIET_HOURS,
-        clock=cast(Clock, clock),
+    worker = delivery_worker(
+        session_factory, FakeGateway([TelegramSendError("forbidden", blocked=True)]), clock
     )
 
     result = await worker.run_batch(limit=1)
@@ -1043,7 +1065,7 @@ async def test_permanent_error_is_failed_once_and_never_retried(
     )
     await outbox_service(session_factory, clock).materialize()
     gateway = FakeGateway([TelegramSendError("bad_request")])
-    worker = DeliveryWorker(session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock))
+    worker = delivery_worker(session_factory, gateway, clock)
 
     first = await worker.run_batch()
     clock.advance(timedelta(days=1))
@@ -1098,9 +1120,7 @@ async def test_incomplete_payload_fails_all_unrepresented_deliveries(
                 "chunks": [{"text": "partial", "delivery_ids": [delivery_ids[0]]}],
             }
 
-    result = await DeliveryWorker(
-        session_factory, FakeGateway(), QUIET_HOURS, clock=cast(Clock, clock)
-    ).run_batch()
+    result = await delivery_worker(session_factory, FakeGateway(), clock).run_batch()
 
     async with session_factory() as session:
         outbox = await session.scalar(select(NotificationOutbox))
@@ -1148,8 +1168,8 @@ async def test_concurrent_workers_claim_each_outbox_once(
     await service.materialize()
     gateway = SlowGateway()
     workers = (
-        DeliveryWorker(session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock)),
-        DeliveryWorker(session_factory, gateway, QUIET_HOURS, clock=cast(Clock, clock)),
+        delivery_worker(session_factory, gateway, clock),
+        delivery_worker(session_factory, gateway, clock),
     )
 
     results = await asyncio.gather(*(worker.run_batch(limit=1) for worker in workers))
@@ -1195,15 +1215,13 @@ async def test_stale_processing_lease_is_recovered_after_restart(
                 update(NotificationDelivery).values(status=DeliveryStatus.PROCESSING)
             )
 
-    result = await DeliveryWorker(
-        session_factory, FakeGateway(), QUIET_HOURS, clock=cast(Clock, clock)
-    ).run_batch()
+    result = await delivery_worker(session_factory, FakeGateway(), clock).run_batch()
 
     assert result.sent == 1
 
 
 @pytest.mark.asyncio
-async def test_digest_payload_contains_safe_registration_link(
+async def test_digest_contains_safe_registration_link(
     delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
 ) -> None:
     _, session_factory = delivery_database
@@ -1225,14 +1243,12 @@ async def test_digest_payload_contains_safe_registration_link(
     for event_id in (linked, unsafe):
         await add_change(session_factory, event_id, 1, NotificationType.NEW_EVENT)
 
-    await outbox_service(
-        session_factory, FrozenClock(datetime(2030, 1, 1, 7, tzinfo=UTC))
-    ).materialize()
+    clock = FrozenClock(datetime(2030, 1, 1, 7, tzinfo=UTC))
+    gateway = FakeGateway()
+    await outbox_service(session_factory, clock).materialize()
+    await delivery_worker(session_factory, gateway, clock).run_batch()
 
-    async with session_factory() as session:
-        outbox = await session.scalar(select(NotificationOutbox))
-    assert outbox is not None
-    text_value = outbox.payload["chunks"][0]["text"]
+    ((_, text_value),) = gateway.calls
     assert "https://share.kz/gBZ5" in text_value
     assert "javascript" not in text_value
 
@@ -1260,14 +1276,12 @@ async def test_digest_registration_link_opens_the_site_form_when_anchored(
             )
     await add_change(session_factory, event_id, 1, NotificationType.NEW_EVENT)
 
-    await outbox_service(
-        session_factory, FrozenClock(datetime(2030, 1, 1, 7, tzinfo=UTC))
-    ).materialize()
+    clock = FrozenClock(datetime(2030, 1, 1, 7, tzinfo=UTC))
+    gateway = FakeGateway()
+    await outbox_service(session_factory, clock).materialize()
+    await delivery_worker(session_factory, gateway, clock).run_batch()
 
-    async with session_factory() as session:
-        outbox = await session.scalar(select(NotificationOutbox))
-    assert outbox is not None
-    text_value = outbox.payload["chunks"][0]["text"]
+    ((_, text_value),) = gateway.calls
     assert "🔗 https://terricon.kz/ru/it#aleksanova28.10" in text_value
     assert "share.kz" not in text_value
 
@@ -1308,18 +1322,17 @@ async def test_programs_reach_only_program_subscribers_with_a_kind_badge(
             new_categories=(CategorySlug.AI_DATA,),
             change_data={"new": True},
         )
-    service = outbox_service(session_factory, FrozenClock(datetime(2030, 1, 1, 7, tzinfo=UTC)))
+    clock = FrozenClock(datetime(2030, 1, 1, 7, tzinfo=UTC))
+    gateway = FakeGateway()
 
-    await service.materialize()
+    await outbox_service(session_factory, clock).materialize()
+    await delivery_worker(session_factory, gateway, clock).run_batch()
 
     async with session_factory() as session:
         recipients = {
             (row.event_id, row.user_id)
             for row in (await session.scalars(select(NotificationDelivery))).all()
         }
-        outbox = await session.scalar(
-            select(NotificationOutbox).where(NotificationOutbox.user_id == program_user)
-        )
 
     assert {user for event, user in recipients if event == program_id} == {
         program_user,
@@ -1327,5 +1340,547 @@ async def test_programs_reach_only_program_subscribers_with_a_kind_badge(
     }
     assert category_user in {user for event, user in recipients if event == neconf_id}
     assert program_user not in {user for event, user in recipients if event == neconf_id}
-    assert outbox is not None
-    assert "🚀 Акселератор: Accelerator" in outbox.payload["chunks"][0]["text"]
+    assert "🚀 Акселератор: Accelerator" in dict(gateway.calls)[4200003]
+
+
+NIGHT = datetime(2030, 1, 1, 18, tzinfo=UTC)  # 23:00 Almaty
+MORNING = datetime(2030, 1, 2, 4, tzinfo=UTC)  # 09:00 Almaty
+GONE: dict[str, object] = {
+    "is_available": {"old": True, "new": False},
+    "state": {"old": "active", "new": "hidden"},
+}
+BACK: dict[str, object] = {
+    "is_available": {"old": False, "new": True},
+    "state": {"old": "hidden", "new": "active"},
+}
+
+
+async def update_event(
+    session_factory: async_sessionmaker[AsyncSession], event_id: int, **values: object
+) -> None:
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(update(Event).where(Event.id == event_id).values(**values))
+
+
+async def rename_event(
+    session_factory: async_sessionmaker[AsyncSession], event_id: int, title: str
+) -> None:
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(EventLocalization)
+                .where(EventLocalization.event_id == event_id)
+                .values(title=title)
+            )
+
+
+async def delivery_statuses(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> list[DeliveryStatus]:
+    async with session_factory() as session:
+        return list(
+            (
+                await session.scalars(
+                    select(NotificationDelivery.status).order_by(NotificationDelivery.id)
+                )
+            ).all()
+        )
+
+
+async def queue_night_changes(
+    session_factory: async_sessionmaker[AsyncSession],
+    clock: FrozenClock,
+    event_id: int,
+    *changes: tuple[NotificationType, dict[str, object]],
+    first_revision: int = 2,
+) -> None:
+    """Materialize every change separately, the way they join one night batch."""
+    service = outbox_service(session_factory, clock)
+    for revision, (notification_type, change_data) in enumerate(changes, start=first_revision):
+        await add_change(
+            session_factory, event_id, revision, notification_type, change_data=change_data
+        )
+        await service.materialize()
+
+
+@pytest.mark.asyncio
+async def test_digest_names_every_field_changed_overnight(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4300001, SubscriptionMode.ALL)
+    event_id = await add_event(session_factory, 5300001, "Moved", datetime(2030, 1, 5, tzinfo=UTC))
+    clock = FrozenClock(NIGHT)
+    await queue_night_changes(
+        session_factory,
+        clock,
+        event_id,
+        (NotificationType.IMPORTANT_CHANGE, {"address": {"old": "A", "new": "B"}}),
+        (NotificationType.IMPORTANT_CHANGE, {"format": {"old": "online", "new": "offline"}}),
+        (NotificationType.IMPORTANT_CHANGE, {"titles": {"old": {"ru": "A"}, "new": {"ru": "B"}}}),
+        (NotificationType.IMPORTANT_CHANGE, {"titles": {"old": {"ru": "B"}, "new": {"ru": "A"}}}),
+    )
+    clock.current = MORNING
+    gateway = FakeGateway()
+
+    result = await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    ((_, message),) = gateway.calls
+    assert message.endswith("Изменено: адрес, формат")
+    assert result.sent == 1
+    assert await delivery_statuses(session_factory) == [DeliveryStatus.SENT] * 4
+
+
+@pytest.mark.asyncio
+async def test_event_that_disappeared_and_returned_overnight_is_not_mentioned(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4300011, SubscriptionMode.ALL)
+    event_id = await add_event(session_factory, 5300011, "Back", datetime(2030, 1, 5, tzinfo=UTC))
+    clock = FrozenClock(NIGHT)
+    await queue_night_changes(
+        session_factory,
+        clock,
+        event_id,
+        (NotificationType.CANCELLATION, GONE),
+        (NotificationType.IMPORTANT_CHANGE, BACK),
+    )
+    clock.current = MORNING
+    gateway = FakeGateway()
+    worker = delivery_worker(session_factory, gateway, clock)
+
+    result = await worker.run_batch()
+    clock.advance(timedelta(hours=1))
+    repeated = await worker.run_batch()
+
+    assert gateway.calls == []
+    assert (result.claimed, result.sent, result.failed, result.skipped) == (1, 0, 0, 1)
+    assert repeated.claimed == 0
+    (outbox,) = await user_outboxes(session_factory, user_id)
+    assert outbox.status is DeliveryStatus.SKIPPED
+    assert outbox.locked_at is None and outbox.sent_at is None and outbox.last_error_code is None
+    assert await delivery_statuses(session_factory) == [DeliveryStatus.SKIPPED] * 2
+
+
+@pytest.mark.asyncio
+async def test_event_returned_with_a_new_address_is_a_change_of_the_address_only(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4300021, SubscriptionMode.ALL)
+    event_id = await add_event(session_factory, 5300021, "Back", datetime(2030, 1, 5, tzinfo=UTC))
+    clock = FrozenClock(NIGHT)
+    await queue_night_changes(
+        session_factory,
+        clock,
+        event_id,
+        (NotificationType.CANCELLATION, GONE),
+        (NotificationType.IMPORTANT_CHANGE, {**BACK, "address": {"old": "A", "new": "B"}}),
+    )
+    clock.current = MORNING
+    gateway = FakeGateway()
+
+    await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    ((_, message),) = gateway.calls
+    assert "Событие отменено" not in message
+    assert message.endswith("Изменено: адрес")
+
+
+@pytest.mark.asyncio
+async def test_digest_uses_event_state_at_the_first_attempt(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4300031, SubscriptionMode.ALL)
+    clock = FrozenClock(NIGHT)
+    later = datetime(2030, 1, 5, tzinfo=UTC)
+    started = datetime(2030, 1, 2, 3, tzinfo=UTC)  # 08:00 Almaty, an hour before the digest
+    change = NotificationType.IMPORTANT_CHANGE
+    address: dict[str, object] = {"address": {"old": "A", "new": "B"}}
+    cases: tuple[tuple[str, NotificationType, dict[str, object], datetime, bool], ...] = (
+        ("New available", NotificationType.NEW_EVENT, {"new": True}, later, True),
+        ("New hidden", NotificationType.NEW_EVENT, {"new": True}, later, False),
+        ("New started", NotificationType.NEW_EVENT, {"new": True}, started, True),
+        ("Changed", change, address, later, True),
+        ("Changed hidden", change, address, later, False),
+        ("Changed started", change, address, started, True),
+        ("Cancelled", NotificationType.CANCELLATION, GONE, later, False),
+        ("Cancelled returned", NotificationType.CANCELLATION, GONE, later, True),
+        ("Cancelled started", NotificationType.CANCELLATION, GONE, started, False),
+    )
+    for offset, (title, notification_type, change_data, starts_at, available) in enumerate(cases):
+        event_id = await add_event(session_factory, 5300031 + offset, title, starts_at)
+        await queue_night_changes(
+            session_factory, clock, event_id, (notification_type, change_data)
+        )
+        await update_event(
+            session_factory,
+            event_id,
+            is_available=available,
+            state=EventState.ACTIVE if available else EventState.HIDDEN,
+        )
+        await rename_event(session_factory, event_id, f"{title}, renamed")
+    clock.current = MORNING
+    gateway = FakeGateway()
+
+    result = await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    sent = [line for _, message in gateway.calls for line in message.splitlines() if "•" in line]
+    assert sent == [
+        "• New started, renamed",
+        "• New available, renamed",
+        "• Changed, renamed",
+        "• Cancelled, renamed",
+    ]
+    assert result.sent == 1
+    assert [status.value for status in await delivery_statuses(session_factory)] == [
+        "sent",
+        "skipped",
+        "sent",
+        "sent",
+        "skipped",
+        "skipped",
+        "sent",
+        "skipped",
+        "skipped",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_new_event_whose_day_has_passed_is_not_announced(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4300041, SubscriptionMode.ALL)
+    event_id = await add_event(
+        session_factory,
+        5300041,
+        "Late show",
+        datetime(2030, 1, 1, 18, 30, tzinfo=UTC),  # 23:30 Almaty
+    )
+    clock = FrozenClock(NIGHT)
+    await queue_night_changes(
+        session_factory, clock, event_id, (NotificationType.NEW_EVENT, {"new": True})
+    )
+    clock.current = MORNING
+    gateway = FakeGateway()
+
+    result = await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    assert gateway.calls == []
+    assert result.skipped == 1
+
+
+@pytest.mark.asyncio
+async def test_new_event_changed_overnight_is_one_plain_announcement(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4300051, SubscriptionMode.ALL)
+    event_id = await add_event(session_factory, 5300051, "Fresh", datetime(2030, 1, 5, tzinfo=UTC))
+    clock = FrozenClock(NIGHT)
+    await queue_night_changes(
+        session_factory,
+        clock,
+        event_id,
+        (NotificationType.NEW_EVENT, {"new": True, "classified_at": NIGHT.isoformat()}),
+        (NotificationType.CANCELLATION, GONE),
+        (NotificationType.IMPORTANT_CHANGE, {**BACK, "address": {"old": "A", "new": "B"}}),
+    )
+    clock.current = MORNING
+    gateway = FakeGateway()
+
+    await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    ((_, message),) = gateway.calls
+    assert message == "🆕 Новые мероприятия\n\n• Fresh\n📅 05.01.2030 05:00"
+    assert await delivery_statuses(session_factory) == [DeliveryStatus.SENT] * 3
+
+
+@pytest.mark.asyncio
+async def test_language_is_chosen_at_the_first_attempt_and_parts_survive_a_retry(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4300061, SubscriptionMode.ALL)
+    clock = FrozenClock(datetime(2030, 1, 1, 7, tzinfo=UTC))
+    event_ids = [
+        await add_event(
+            session_factory,
+            5300061 + offset,
+            letter * 60,
+            datetime(2030, 1, 5 + offset, tzinfo=UTC),
+        )
+        for offset, letter in enumerate(("A", "B", "C"))
+    ]
+    for event_id in event_ids:
+        await add_change(session_factory, event_id, 1, NotificationType.NEW_EVENT)
+    await outbox_service(session_factory, clock).materialize()
+    await set_locale(session_factory, user_id, Locale.KZ)
+    await update_event(session_factory, event_ids[2], is_available=False)
+    gateway = FakeGateway([101, TelegramSendError("network", transient=True), 102])
+    worker = delivery_worker(session_factory, gateway, clock, text_limit=90)
+
+    first = await worker.run_batch()
+    waiting = await delivery_statuses(session_factory)
+    await set_locale(session_factory, user_id, Locale.RU)
+    for event_id in event_ids:
+        await rename_event(session_factory, event_id, "Renamed")
+        await update_event(session_factory, event_id, is_available=event_id == event_ids[2])
+    clock.advance(timedelta(minutes=1))
+    second = await worker.run_batch()
+
+    messages = [message for _, message in gateway.calls]
+    assert len(messages) == 3
+    assert "A" * 60 in messages[0] and "B" * 60 in messages[1]
+    header = LocalizationCatalog.load(PROJECT_ROOT / "locales").get(
+        Locale.KZ, "notifications.new_events"
+    )
+    assert all(message.startswith(f"🆕 {header}") for message in messages)
+    assert messages[2] == messages[1]
+    assert (first.retrying, second.sent) == (1, 1)
+    assert waiting == [DeliveryStatus.SENT, DeliveryStatus.RETRY_WAIT, DeliveryStatus.SKIPPED]
+    assert await delivery_statuses(session_factory) == [
+        DeliveryStatus.SENT,
+        DeliveryStatus.SENT,
+        DeliveryStatus.SKIPPED,
+    ]
+
+
+async def set_locale(
+    session_factory: async_sessionmaker[AsyncSession], user_id: int, locale: Locale
+) -> None:
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(update(User).where(User.id == user_id).values(locale=locale))
+
+
+@pytest.mark.asyncio
+async def test_permanent_error_leaves_skipped_deliveries_skipped(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4300071, SubscriptionMode.ALL)
+    clock = FrozenClock(datetime(2030, 1, 1, 7, tzinfo=UTC))
+    for offset, title in enumerate(("Shown", "Hidden")):
+        await add_new_event_change(session_factory, 5300071 + offset, title)
+    await outbox_service(session_factory, clock).materialize()
+    async with session_factory() as session:
+        hidden = await session.scalar(select(Event.id).where(Event.source_id == 5300072))
+    assert hidden is not None
+    await update_event(session_factory, hidden, is_available=False)
+    gateway = FakeGateway([TelegramSendError("bad_request")])
+
+    result = await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    assert result.failed == 1
+    assert "Hidden" not in gateway.calls[0][1]
+    assert await delivery_statuses(session_factory) == [
+        DeliveryStatus.FAILED,
+        DeliveryStatus.SKIPPED,
+    ]
+
+
+class CrashingGateway(FakeGateway):
+    async def send_message(
+        self, telegram_id: int, message: str, buttons: Sequence[EventButton] = ()
+    ) -> int:
+        await super().send_message(telegram_id, message, buttons)
+        raise RuntimeError("process killed")
+
+
+@pytest.mark.asyncio
+async def test_crash_after_assembling_resumes_with_the_same_parts(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4300081, SubscriptionMode.ALL)
+    clock = FrozenClock(datetime(2030, 1, 1, 7, tzinfo=UTC))
+    event_id = await add_event(session_factory, 5300081, "First", datetime(2030, 1, 5, tzinfo=UTC))
+    await add_change(session_factory, event_id, 1, NotificationType.NEW_EVENT)
+    await outbox_service(session_factory, clock).materialize()
+    await rename_event(session_factory, event_id, "Assembled")
+    crashed = CrashingGateway()
+
+    with pytest.raises(RuntimeError, match="process killed"):
+        await delivery_worker(session_factory, crashed, clock).run_batch()
+    await rename_event(session_factory, event_id, "Too late")
+    clock.advance(timedelta(minutes=5))
+    gateway = FakeGateway()
+    result = await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    assert "Assembled" in crashed.calls[0][1]
+    assert gateway.calls == crashed.calls
+    assert result.sent == 1
+
+
+@pytest.mark.asyncio
+async def test_crash_before_assembling_assembles_again(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4300091, SubscriptionMode.ALL)
+    clock = FrozenClock(datetime(2030, 1, 1, 7, tzinfo=UTC))
+    event_id = await add_event(session_factory, 5300091, "First", datetime(2030, 1, 5, tzinfo=UTC))
+    await add_change(session_factory, event_id, 1, NotificationType.NEW_EVENT)
+    await outbox_service(session_factory, clock).materialize()
+    gateway = FakeGateway()
+    worker = delivery_worker(session_factory, gateway, clock)
+
+    def crash(*_: object) -> None:
+        raise RuntimeError("process killed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DigestRenderer, "render", crash)
+        with pytest.raises(RuntimeError, match="process killed"):
+            await worker.run_batch()
+    await rename_event(session_factory, event_id, "Second")
+    clock.advance(timedelta(minutes=5))
+    result = await worker.run_batch()
+
+    assert result.sent == 1
+    ((_, message),) = gateway.calls
+    assert "Second" in message
+
+
+@pytest.mark.asyncio
+async def test_ready_batch_of_the_previous_version_is_sent_as_is_and_not_extended(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4300101, SubscriptionMode.ALL)
+    clock = FrozenClock(NIGHT)
+    service = outbox_service(session_factory, clock)
+    await add_new_event_change(session_factory, 5300101, "Old")
+    await service.materialize()
+    async with session_factory() as session:
+        async with session.begin():
+            delivery_id = await session.scalar(select(NotificationDelivery.id))
+            await session.execute(
+                update(NotificationOutbox).values(
+                    payload={
+                        "version": 1,
+                        "locale": "ru",
+                        "chunks": [{"text": "Ready text", "delivery_ids": [delivery_id]}],
+                    }
+                )
+            )
+            await session.execute(update(Event).values(is_available=False))
+    await add_new_event_change(session_factory, 5300102, "Joining")
+    await service.materialize()
+    clock.current = MORNING
+    gateway = FakeGateway()
+
+    result = await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    messages = [message for _, message in gateway.calls]
+    assert len(messages) == 2
+    assert messages[0] == "Ready text"
+    assert "Joining" in messages[1]
+    assert result.sent == 2
+    assert [item.status for item in await user_outboxes(session_factory, user_id)] == [
+        DeliveryStatus.SENT,
+        DeliveryStatus.SENT,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_change_does_not_join_a_batch_claimed_at_the_same_moment(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4300111, SubscriptionMode.ALL)
+    service = outbox_service(session_factory, FrozenClock(NIGHT))
+    await add_new_event_change(session_factory, 5300111, "First")
+    await service.materialize()
+    await add_new_event_change(session_factory, 5300112, "Second")
+
+    # The worker's claim holds the batch while a new delivery is looking for it.
+    async with session_factory() as session:
+        async with session.begin():
+            claimed = await session.scalar(select(NotificationOutbox).with_for_update())
+            assert claimed is not None
+            joining = asyncio.create_task(service.materialize())
+            await asyncio.sleep(0.2)
+            assert not joining.done()
+            claimed.status = DeliveryStatus.PROCESSING
+    result = await asyncio.wait_for(joining, timeout=5)
+
+    assert result.outboxes == 1
+    old, new = await user_outboxes(session_factory, user_id)
+    assert (old.status, new.status) == (DeliveryStatus.PROCESSING, DeliveryStatus.PENDING)
+    async with session_factory() as session:
+        outbox_ids = list(
+            await session.scalars(
+                select(NotificationDelivery.outbox_id).order_by(NotificationDelivery.id)
+            )
+        )
+    assert outbox_ids == [old.id, new.id]
+
+
+@pytest.mark.asyncio
+async def test_delivery_never_joins_a_batch_of_another_user(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4300121, SubscriptionMode.ALL)
+    other_id = await add_user(session_factory, 4300122, SubscriptionMode.NONE)
+    async with session_factory() as session:
+        async with session.begin():
+            foreign = NotificationOutbox(
+                user_id=other_id,
+                batch_id=uuid4(),
+                batch_key=f"quiet:{user_id}:{MORNING.isoformat()}:1",
+                payload={"version": 1, "assembled": False},
+                available_at=MORNING,
+            )
+            session.add(foreign)
+            await session.flush()
+            foreign_id = foreign.id
+    await add_new_event_change(session_factory, 5300121, "Mine")
+
+    await outbox_service(session_factory, FrozenClock(NIGHT)).materialize()
+
+    async with session_factory() as session:
+        outbox_id = await session.scalar(select(NotificationDelivery.outbox_id))
+    assert outbox_id != foreign_id
+    (own,) = await user_outboxes(session_factory, user_id)
+    assert outbox_id == own.id
+
+
+class BlockingGateway(FakeGateway):
+    """Another worker blocks the user while this one waits for Telegram."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession], user_id: int) -> None:
+        super().__init__([TelegramSendError("network", transient=True)])
+        self.session_factory = session_factory
+        self.user_id = user_id
+
+    async def send_message(
+        self, telegram_id: int, message: str, buttons: Sequence[EventButton] = ()
+    ) -> int:
+        await set_outbox_status(self.session_factory, self.user_id, DeliveryStatus.BLOCKED)
+        return await super().send_message(telegram_id, message, buttons)
+
+
+@pytest.mark.asyncio
+async def test_retry_does_not_revive_a_blocked_batch(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4300131, SubscriptionMode.ALL)
+    clock = FrozenClock(datetime(2030, 1, 1, 7, tzinfo=UTC))
+    await add_new_event_change(session_factory, 5300131, "Blocked")
+    await outbox_service(session_factory, clock).materialize()
+    gateway = BlockingGateway(session_factory, user_id)
+
+    result = await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    (outbox,) = await user_outboxes(session_factory, user_id)
+    assert outbox.status is DeliveryStatus.BLOCKED
+    assert outbox.last_error_code is None
+    assert result.retrying == 0

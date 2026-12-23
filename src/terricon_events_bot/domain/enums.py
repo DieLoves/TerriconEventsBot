@@ -107,6 +107,7 @@ class DeliveryStatus(StrEnum):
     RETRY_WAIT = "retry_wait"
     FAILED = "failed"
     BLOCKED = "blocked"
+    SKIPPED = "skipped"
 
 
 class FeedbackKind(StrEnum):

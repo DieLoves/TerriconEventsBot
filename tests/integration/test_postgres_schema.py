@@ -420,3 +420,111 @@ async def test_batch_key_is_unique_only_among_active_outboxes(
         async with engine.begin() as connection:
             await connection.execute(text("DELETE FROM users WHERE telegram_id = 4000001"))
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_skipped_status_migration_downgrades_and_upgrades_again(
+    migrated_database_url: str,
+    alembic_runner: Callable[..., None],
+) -> None:
+    async def schema() -> tuple[list[str], list[tuple[str, str]], list[str]]:
+        engine = create_async_engine(migrated_database_url)
+        try:
+            async with engine.connect() as connection:
+                labels = await connection.scalars(
+                    text("SELECT unnest(enum_range(NULL::delivery_status))::text")
+                )
+                indexes = await connection.execute(
+                    text(
+                        "SELECT indexname, indexdef FROM pg_indexes WHERE tablename IN "
+                        "('notification_outbox', 'notification_deliveries', "
+                        "'broadcast_deliveries') ORDER BY indexname"
+                    )
+                )
+                defaults = await connection.scalars(
+                    text(
+                        "SELECT column_default FROM information_schema.columns "
+                        "WHERE udt_name = 'delivery_status' ORDER BY table_name"
+                    )
+                )
+                return (
+                    list(labels),
+                    [(name, definition) for name, definition in indexes],
+                    list(defaults),
+                )
+        finally:
+            await engine.dispose()
+
+    statuses = ["pending", "processing", "sent", "retry_wait", "failed", "blocked"]
+    before = await schema()
+    assert before[0] == [*statuses, "skipped"]
+    assert len(before[2]) == 3
+    engine = create_async_engine(migrated_database_url)
+    async with engine.begin() as connection:
+        user_id = await connection.scalar(
+            text("INSERT INTO users (telegram_id) VALUES (4000011) RETURNING id")
+        )
+        event_id = await connection.scalar(
+            text(
+                "INSERT INTO events (source_id, source_theme, starts_at) "
+                "VALUES (2000011, 'it', now()) RETURNING id"
+            )
+        )
+        for number, status in enumerate((*statuses, "skipped"), start=1):
+            outbox_id = await connection.scalar(
+                text(
+                    "INSERT INTO notification_outbox "
+                    "(user_id, batch_id, batch_key, status, payload) VALUES (:user_id, "
+                    "gen_random_uuid(), :key, CAST(:status AS delivery_status), '{}') RETURNING id"
+                ),
+                {"user_id": user_id, "key": f"key:{number}", "status": status},
+            )
+            await connection.execute(
+                text(
+                    "WITH change AS (INSERT INTO domain_changes "
+                    "(event_id, event_revision, notification_type) "
+                    "VALUES (:event_id, :revision, 'important_change') RETURNING id) "
+                    "INSERT INTO notification_deliveries (user_id, domain_change_id, event_id, "
+                    "outbox_id, event_revision, notification_type, status) "
+                    "SELECT :user_id, id, :event_id, :outbox_id, :revision, 'important_change', "
+                    "CAST(:status AS delivery_status) FROM change"
+                ),
+                {
+                    "event_id": event_id,
+                    "revision": number,
+                    "user_id": user_id,
+                    "outbox_id": outbox_id,
+                    "status": status,
+                },
+            )
+    await engine.dispose()
+    try:
+        await asyncio.to_thread(alembic_runner, command.downgrade, "0015_active_batch_key")
+        down = await schema()
+        engine = create_async_engine(migrated_database_url)
+        async with engine.connect() as connection:
+            stored = (
+                await connection.execute(
+                    text(
+                        "SELECT outbox.status::text, delivery.status::text "
+                        "FROM notification_outbox AS outbox "
+                        "JOIN notification_deliveries AS delivery "
+                        "ON delivery.outbox_id = outbox.id "
+                        "WHERE outbox.user_id = :user_id ORDER BY outbox.id"
+                    ),
+                    {"user_id": user_id},
+                )
+            ).all()
+        await engine.dispose()
+    finally:
+        await asyncio.to_thread(alembic_runner, command.upgrade, "head")
+        engine = create_async_engine(migrated_database_url)
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM users WHERE telegram_id = 4000011"))
+            await connection.execute(text("DELETE FROM events WHERE source_id = 2000011"))
+        await engine.dispose()
+
+    assert down == (statuses, before[1], before[2])
+    # The previous version must neither send skipped notifications nor report them as failed.
+    assert stored == [(status, status) for status in (*statuses, "sent")]
+    assert await schema() == before
