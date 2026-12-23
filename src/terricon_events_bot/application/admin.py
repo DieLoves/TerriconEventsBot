@@ -218,7 +218,8 @@ class AdminService:
         now = self._now()
         async with self._session_factory() as session:
             async with session.begin():
-                event = await session.get(Event, event_id, with_for_update=True)
+                # FOR NO KEY UPDATE and events first: the lock order of SyncService.
+                event = await session.get(Event, event_id, with_for_update={"key_share": True})
                 if event is None:
                     raise LookupError("Event does not exist")
                 if event.semantic_hash is None:

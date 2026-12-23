@@ -327,11 +327,11 @@ class ClassificationWorker:
         cost = calculate_ai_cost(usage, self._pricing) if usage is not None else None
         async with self._session_factory() as session:
             async with session.begin():
+                event_exists = await self._lock_event(session, job.event_id)
                 classification = await session.get(
                     EventClassification, job.event_id, with_for_update=True
                 )
                 if usage is not None and cost is not None:
-                    event_exists = await session.get(Event, job.event_id) is not None
                     session.add(
                         AIUsage(
                             event_id=job.event_id if event_exists else None,
@@ -398,10 +398,10 @@ class ClassificationWorker:
         cost = calculate_ai_cost(result.usage, self._pricing)
         async with self._session_factory() as session:
             async with session.begin():
+                event_exists = await self._lock_event(session, job.event_id)
                 classification = await session.get(
                     EventClassification, job.event_id, with_for_update=True
                 )
-                event_exists = await session.get(Event, job.event_id) is not None
                 session.add(
                     AIUsage(
                         event_id=job.event_id if event_exists else None,
@@ -650,6 +650,18 @@ class ClassificationWorker:
                     )
                 )
                 await self._refresh_budget_alert(session, now)
+
+    @staticmethod
+    async def _lock_event(session: AsyncSession, event_id: int) -> bool:
+        """Lock the event before its classification, in the order of SyncService.
+
+        FOR KEY SHARE is what the inserts referencing the event take anyway. Only the ID is
+        read: other columns may change until the classification row is locked.
+        """
+        locked_id = await session.scalar(
+            select(Event.id).where(Event.id == event_id).with_for_update(read=True, key_share=True)
+        )
+        return locked_id is not None
 
     @staticmethod
     async def _current_categories(session: AsyncSession, event_id: int) -> tuple[CategorySlug, ...]:

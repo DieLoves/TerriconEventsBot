@@ -11,7 +11,7 @@ from time import monotonic
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, update
+from sqlalchemy import ColumnElement, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from terricon_events_bot.domain.enums import (
@@ -659,20 +659,19 @@ class SyncService:
         now: datetime,
     ) -> tuple[int, int, int]:
         relevant_ids = set(merged) | observed_all
-        db_events: list[Event] = []
-        if relevant_ids:
-            db_events.extend(
-                (
-                    await session.scalars(
-                        select(Event).where(Event.source_id.in_(relevant_ids)).with_for_update()
-                    )
-                ).all()
-            )
+        affected: ColumnElement[bool] = Event.source_id.in_(relevant_ids)
         if count_missing:
-            missing_candidates = select(Event).where(Event.is_available.is_(True))
-            if relevant_ids:
-                missing_candidates = missing_candidates.where(Event.source_id.not_in(relevant_ids))
-            db_events.extend((await session.scalars(missing_candidates.with_for_update())).all())
+            affected = or_(affected, Event.is_available.is_(True))
+        # Lock order shared with ClassificationWorker and AdminService: events, then
+        # event_classifications, each by ascending ID. FOR NO KEY UPDATE lets other
+        # transactions insert rows that reference these events.
+        db_events = list(
+            (
+                await session.scalars(
+                    select(Event).where(affected).order_by(Event.id).with_for_update(key_share=True)
+                )
+            ).all()
+        )
         events_by_source = {event.source_id: event for event in db_events}
         new_source_ids: set[int] = set()
         for source_id, incoming in merged.items():
@@ -704,6 +703,21 @@ class SyncService:
         await session.flush()
 
         event_ids = [event.id for event in db_events]
+        classifications: dict[int, EventClassification] = {}
+        if event_ids:
+            # Locked before localizations and categories are read: the worker writes
+            # them while it holds the classification row.
+            classifications = {
+                classification.event_id: classification
+                for classification in (
+                    await session.scalars(
+                        select(EventClassification)
+                        .where(EventClassification.event_id.in_(event_ids))
+                        .order_by(EventClassification.event_id)
+                        .with_for_update()
+                    )
+                ).all()
+            }
         localization_rows = (
             (
                 await session.scalars(
@@ -717,7 +731,6 @@ class SyncService:
         for row in localization_rows:
             localizations[row.event_id][row.locale] = row
         categories: dict[int, list[str]] = defaultdict(list)
-        classifications: dict[int, EventClassification] = {}
         if event_ids:
             category_rows = (
                 await session.execute(
@@ -728,16 +741,6 @@ class SyncService:
             ).all()
             for event_id, category in category_rows:
                 categories[event_id].append(category.value)
-            classifications = {
-                classification.event_id: classification
-                for classification in (
-                    await session.scalars(
-                        select(EventClassification).where(
-                            EventClassification.event_id.in_(event_ids)
-                        )
-                    )
-                ).all()
-            }
 
         created = len(new_source_ids)
         updated_events = 0
