@@ -6,6 +6,11 @@
 
 ## Ежедневный backup
 
+На боевом VPS копии создаются автоматически: cron пользователя `dev`, ежедневно в 02:15 по времени
+сервера (`Asia/Almaty`), каталог `backups/daily` в корне репозитория (не попадает в Git), вывод — в
+`backups/daily/backup.log`. Проверить: `crontab -l` и `ls -l backups/daily`. Вторая копия вне VPS пока
+не настроена.
+
 Host-скрипт запускает `pg_dump` внутри PostgreSQL-контейнера, атомарно сохраняет custom-format
 архив вне database volume и оставляет семь последних архивов:
 
@@ -17,7 +22,7 @@ BACKUP_DIR=/var/backups/terricon-events-bot ./scripts/backup.sh
 `0700` для каталога и `0600` для нового архива. Архивы называются
 `terricon-YYYYMMDDTHHMMSSNNNNNNNNNZ-PID.dump`.
 
-Пример ежедневного cron в 02:15 UTC:
+Пример для другой установки, ежедневно в 02:15 по времени сервера:
 
 ```cron
 15 2 * * * cd /opt/terricon-events-bot && BACKUP_DIR=/var/backups/terricon-events-bot ./scripts/backup.sh >>/var/log/terricon-backup.log 2>&1
@@ -81,12 +86,16 @@ BACKUP_DIR=/var/backups/terricon-events-bot ./scripts/restore-smoke.sh
 5. Пересоздать приложение и проверить состояние:
 
    ```bash
-   docker compose up -d app
+   docker compose up -d --wait app
    docker compose ps
    docker compose exec -T app terricon-healthcheck
    ```
 
-   Healthcheck должен вывести `database`, `schema` и `heartbeat` со значением `true`.
+   `terricon-healthcheck` должен вывести `database`, `schema` и `heartbeat` со значением `true`.
+   Запускать его нужно после `--wait`: в БД может ещё лежать свежий heartbeat прежнего контейнера.
+   Сам контейнер проверяется проще: файл `HEARTBEAT_FILE` должен быть не старше 90 секунд, а бот
+   обновляет его только после записи heartbeat в БД. `unhealthy` появляется после трёх неудачных
+   проверок подряд, то есть до трёх минут после последней записи.
 
 6. Выполнить smoke-проверки без платных автоматических запросов:
 
@@ -132,6 +141,20 @@ EXPECTED_SCHEMA_REVISION=0011_groq_shared_quota ./scripts/restore-smoke.sh "$bac
 8 endpoint (6 `getAllEvents` + 2 `eventsByStage`). Первый цикл после выкатки добавляет
 записи `eventsByStage` (~81) без уведомлений о прошедших; в `/status` строка
 «Источник: eventsByStage (основной)».
+
+## Проверка здоровья и логи (этап 1 версии 2.0)
+
+В `compose.yaml` изменён healthcheck сервиса `db`, поэтому первая выкатка пересоздаст контейнер
+PostgreSQL. Данные остаются в volume, но бот на это время теряет соединение: перед шагом 4 его нужно
+остановить командой `docker compose stop app`.
+
+`apscheduler` и `httpx` пишут в лог только предупреждения и ошибки. Каждая
+синхронизация, в том числе неудачная, оставляет одну строку `Sync finished` с источником и статусом,
+успешная — ещё и с числом изменений:
+
+```bash
+docker compose logs --since=24h app | grep "Sync finished"
+```
 
 ## Beta и public mode
 

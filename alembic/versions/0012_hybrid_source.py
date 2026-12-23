@@ -25,9 +25,7 @@ def upgrade() -> None:
     op.add_column("events", sa.Column("event_type", sa.String(64)))
     op.add_column(
         "users",
-        sa.Column(
-            "program_notifications", sa.Boolean(), server_default=sa.false(), nullable=False
-        ),
+        sa.Column("program_notifications", sa.Boolean(), server_default=sa.false(), nullable=False),
     )
     op.add_column("sync_runs", sa.Column("source", _SYNC_SOURCE))
     op.add_column("sync_state", sa.Column("fallback_since", sa.DateTime(timezone=True)))

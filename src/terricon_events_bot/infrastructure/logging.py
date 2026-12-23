@@ -20,6 +20,8 @@ _SENSITIVE_KEYS = {
     "token",
     "user_id",
 }
+# At INFO these write several lines per scheduled job and per HTTP request.
+_NOISY_LOGGERS = ("apscheduler", "httpx")
 _STANDARD_LOG_RECORD_KEYS = set(logging.makeLogRecord({}).__dict__)
 
 
@@ -108,3 +110,5 @@ def configure_logging(level: str, secrets: Iterable[str] = ()) -> None:
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(level)
+    for name in _NOISY_LOGGERS:
+        logging.getLogger(name).setLevel(max(root.level, logging.WARNING))

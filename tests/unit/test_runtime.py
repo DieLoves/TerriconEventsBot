@@ -1,3 +1,7 @@
+import os
+import re
+import subprocess
+import time
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
@@ -136,3 +140,101 @@ def test_runtime_configuration_error_does_not_print_secret_values(
 
     assert caught.value.code == 2
     assert secret not in capsys.readouterr().err
+
+
+def heartbeat_jobs(heartbeat: AsyncMock, heartbeat_file: Path | None) -> RuntimeJobs:
+    operations = Mock()
+    operations.heartbeat = heartbeat
+    runtime_alerts = Mock()
+    runtime_alerts.failed = AsyncMock(return_value=False)
+    return RuntimeJobs(
+        cast(Foundation, Mock()),
+        cast(Any, operations),
+        cast(Any, Mock()),
+        cast(Any, runtime_alerts),
+        heartbeat_file=heartbeat_file,
+    )
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_refreshes_file_only_after_database_write(tmp_path: Path) -> None:
+    heartbeat_file = tmp_path / "heartbeat"
+
+    async def write_to_database(*, details: dict[str, object]) -> None:
+        assert not heartbeat_file.exists()
+
+    await heartbeat_jobs(AsyncMock(side_effect=write_to_database), heartbeat_file).heartbeat()
+
+    assert heartbeat_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_updates_age_of_an_existing_file(tmp_path: Path) -> None:
+    heartbeat_file = tmp_path / "heartbeat"
+    heartbeat_file.touch()
+    os.utime(heartbeat_file, (1, 1))
+
+    await heartbeat_jobs(AsyncMock(), heartbeat_file).heartbeat()
+
+    assert time.time() - heartbeat_file.stat().st_mtime < 60
+
+
+@pytest.mark.asyncio
+async def test_failed_heartbeat_leaves_file_stale(tmp_path: Path) -> None:
+    heartbeat_file = tmp_path / "heartbeat"
+    heartbeat_file.touch()
+    os.utime(heartbeat_file, (1, 1))
+
+    await heartbeat_jobs(
+        AsyncMock(side_effect=SQLAlchemyError("database unavailable")), heartbeat_file
+    ).heartbeat()
+
+    assert heartbeat_file.stat().st_mtime == 1
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_works_without_a_file() -> None:
+    heartbeat = AsyncMock()
+
+    await heartbeat_jobs(heartbeat, None).heartbeat()
+
+    heartbeat.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("age_seconds", "expected"),
+    [(0, 0), (60, 0), (120, 1), (None, 1)],
+)
+def test_container_healthcheck_checks_heartbeat_age_without_python(
+    tmp_path: Path, age_seconds: int | None, expected: int
+) -> None:
+    root = Path(__file__).resolve().parents[2]
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    match = re.search(r"^HEALTHCHECK .*\\\n\s+CMD (?P<command>.+)$", dockerfile, re.MULTILINE)
+    assert match is not None
+    command = match["command"]
+    assert "python" not in command
+    assert "terricon-healthcheck" not in command
+    assert re.search(r"HEARTBEAT_FILE=/tmp/\S+", dockerfile)
+    heartbeat_file = tmp_path / "heartbeat"
+    if age_seconds is not None:
+        heartbeat_file.touch()
+        modified = time.time() - age_seconds
+        os.utime(heartbeat_file, (modified, modified))
+
+    completed = subprocess.run(
+        ["/bin/sh", "-c", command],
+        env={"PATH": os.environ["PATH"], "HEARTBEAT_FILE": str(heartbeat_file)},
+        check=False,
+    )
+
+    assert completed.returncode == expected
+
+
+def test_postgres_healthchecks_ignore_the_socket_only_initialization_server() -> None:
+    root = Path(__file__).resolve().parents[2]
+    compose = yaml.safe_load((root / "compose.yaml").read_text(encoding="utf-8"))
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+
+    assert "-h 127.0.0.1" in compose["services"]["db"]["healthcheck"]["test"][1]
+    assert "-h 127.0.0.1" in workflow["jobs"]["checks"]["services"]["postgres"]["options"]

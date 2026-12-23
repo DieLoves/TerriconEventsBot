@@ -1,221 +1,269 @@
+<!-- handoff-v2
+{
+  "body_sha256": "e69c4bd9307e366de3dd3b1ef4c2de3537068233915ead03b61530d5e7c99312",
+  "saved_at": "2026-12-23T17:11:36Z",
+  "snapshot": {
+    "files": {
+      "Dockerfile": {
+        "kind": "file",
+        "sha256": "9ff83ada2c60e3f7fd542c9c0752e03f1e48d6078b07ac0da05ff80d72eef7f0"
+      },
+      "compose.yaml": {
+        "kind": "file",
+        "sha256": "d50a5008059e05729932ffc34898d241eec256428a83caf24b6d6f5b5d538a42"
+      },
+      "docs/operations/deployment.md": {
+        "kind": "file",
+        "sha256": "28115864aaf96c74da302fcf9dcfef329018d49205d7b73f52a001d400bab80c"
+      },
+      "docs/specs/hybrid-source-programs.md": {
+        "kind": "file",
+        "sha256": "a20805a8f999ed4ef72a08e519da53712fd4edf4f57047a2d7895154ebf1d25e"
+      },
+      "docs/specs/terricon-events-bot.md": {
+        "kind": "file",
+        "sha256": "c62a45dd02652fe105d0d930df49fe74ec4f8998bcb32977ac602017b4ec8370"
+      },
+      "pyproject.toml": {
+        "kind": "file",
+        "sha256": "326356e6dfbd5552f9efb12674906633e49dd973705173a3fe9a26eca40f447d"
+      },
+      "scripts/backup.sh": {
+        "kind": "file",
+        "sha256": "cbf1419e46ec60cb126ca227f312cd8f2fae807a73c436eab4af601062fcd9c0"
+      },
+      "scripts/restore-smoke.sh": {
+        "kind": "file",
+        "sha256": "f9364d82b5ccf3902cc3a797f601ab6ec5843f2a291b7701da2845dd97de17b2"
+      },
+      "src/terricon_events_bot/application/admin.py": {
+        "kind": "file",
+        "sha256": "6ec94803fd1b80b0a2e51b3eb55f16e862805851b787869e2ea78ebc0ec18476"
+      },
+      "src/terricon_events_bot/application/broadcasts.py": {
+        "kind": "file",
+        "sha256": "534b052c22e66943a5baeb651c4366d2a497e79bd94c63a2fad6dbaf60aa283b"
+      },
+      "src/terricon_events_bot/application/catalog.py": {
+        "kind": "file",
+        "sha256": "d3ef7b4bc26b4bb3c08ee5e6c847ab74e0458de2ddd905481e411cd957e3b94d"
+      },
+      "src/terricon_events_bot/application/classification.py": {
+        "kind": "file",
+        "sha256": "c3b3013d2eea21c21bbafa609c0e98c45fb033f289f571397051beee38bd9229"
+      },
+      "src/terricon_events_bot/application/delivery.py": {
+        "kind": "file",
+        "sha256": "58b5ae83bf392cffcad4b4027911d928af499eae23df69a90736ead75c0fe7a9"
+      },
+      "src/terricon_events_bot/application/feedback.py": {
+        "kind": "file",
+        "sha256": "fe37d4f943e03c72fad6016f702bc36f41762a3ff1dfe13e1915f5114d91edbe"
+      },
+      "src/terricon_events_bot/application/operations.py": {
+        "kind": "file",
+        "sha256": "e4996200b7534f1e156c7205a0f8341985d0b60536f7d4771092ceafef1053f3"
+      },
+      "src/terricon_events_bot/application/sync.py": {
+        "kind": "file",
+        "sha256": "5679c748e2e44f3dbe2720825f73da78a815440cf93abd9848aaa415580da417"
+      },
+      "src/terricon_events_bot/application/users.py": {
+        "kind": "file",
+        "sha256": "55bd15c5620ef579ae52f1a60e613c72049cbca30749f1007068986bcc85eb78"
+      },
+      "src/terricon_events_bot/composition.py": {
+        "kind": "file",
+        "sha256": "cf9b80479797f475d69423c97244beab7e0df36c1f0a4f1b1a11ee79347cdf5e"
+      },
+      "src/terricon_events_bot/infrastructure/models/delivery.py": {
+        "kind": "file",
+        "sha256": "09322f4c2b51216c677399d38988e6f3253d7f0adeecd053b577c1784f06ba97"
+      },
+      "src/terricon_events_bot/infrastructure/terricon/client.py": {
+        "kind": "file",
+        "sha256": "97619467e3567803c08ef5bb8a92fcd9a7f3fc5ecfd61a4d877270e127dfff7f"
+      },
+      "src/terricon_events_bot/infrastructure/terricon/normalization.py": {
+        "kind": "file",
+        "sha256": "3c3ef7e29d4dba545cd02db83980b30e4928250e12d256b9170139b7c188feac"
+      },
+      "src/terricon_events_bot/runtime.py": {
+        "kind": "file",
+        "sha256": "b99559089e3cab0623cdb41993d58fe323042661f8e67e491f52570762c6da90"
+      },
+      "src/terricon_events_bot/telegram/admin.py": {
+        "kind": "file",
+        "sha256": "e5352cefff48fa85dbff9245b781e52e654056327291148ed61c50a20bd7f952"
+      },
+      "src/terricon_events_bot/telegram/feedback.py": {
+        "kind": "file",
+        "sha256": "8828834a3cb80ab95d16f210306e42ec65284c2a321063aba239bb5cfd6e2bf1"
+      },
+      "src/terricon_events_bot/telegram/rendering.py": {
+        "kind": "file",
+        "sha256": "34e3742f0f143a5ad0e2b629483ecac0bab364cae7b4b3b12897907f0cb26c45"
+      },
+      "src/terricon_events_bot/telegram/router.py": {
+        "kind": "file",
+        "sha256": "a6732dea9ef9c20a3158d780368901b345427c203f622f49d4def9ff9270a6e9"
+      },
+      "src/terricon_events_bot/telegram/views.py": {
+        "kind": "file",
+        "sha256": "0464664c0fbeb59b23f3cfb1d372158031c19e1057bffdaaee22997df099e4ea"
+      },
+      "tests/integration/conftest.py": {
+        "kind": "file",
+        "sha256": "670e7f15423eb8f9283db02834fcfc2d141cd4ed7fb3c55ffc6beeec6eed5bb9"
+      }
+    },
+    "repository": {
+      "branch": "main",
+      "dirty": false,
+      "head": "07c566fcfc2561ec63045294253523bd67a752b4",
+      "kind": "git",
+      "status_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "status_paths": [],
+  "version": 2
+}
+-->
+
 # Handoff
 
-## Текущий статус — независимое ревью, 2026-10-21
+## Objective
 
-**Ревью завершено локально; изменения не закоммичены, push и production rollout не выполнялись.**
-Подробности: [`docs/plans/terricon-events-bot-v1-review-2026-10-21.md`](../plans/terricon-events-bot-v1-review-2026-10-21.md).
+Terricon Events Bot 2.0 («ремастер»): исправить найденные аудитом баги и эксплуатационные проблемы, улучшить
+архитектуру, добавить три функции. Аудит и план готовы, пользователь план одобрил 2026-12-23. Следующая сессия
+продолжает **этап 0**.
 
-- Исправлено 12 пунктов: спам изменений/отмен по прошедшим событиям, перехват команд
-  админа ожиданием ответа/рассылки (+ `/cancel`), команды и длинный текст в мастере
-  обратной связи, картинки меню 4,6 → 0,42 МБ + кэш `file_id`, кнопка «Подробнее» для
-  актуального события без регистрации, однократный middleware, ограничение резерва Groq
-  ёмкостью квоты, сохранение категорий при сбое переклассификации, сверка доступа при
-  старте, приоритет актуальных событий в очереди, ссылки в дайджесте, 10 CVE зависимостей.
-- Схема БД не менялась (по-прежнему `0011_groq_shared_quota`); новые env-переменные не нужны.
-- Gate: 280 passed на одноразовой PostgreSQL 17, Ruff/format/mypy/lock/diff, `pip-audit` 0,
-  Docker build + миграции + `terricon-preflight` из образа `terricon-events-bot:review-2026-10-21`.
-- KZ-строки интерфейса заполнены (0 TODO, public readiness-gate проходит). Перевод выполнен
-  агентом по запросу пользователя; вычитка носителем языка желательна до public mode.
+**Полный план (источник истины по составу этапов):**
+`/home/dev/.claude/plans/zany-crafting-diffie-of-13866d9d-18bf-4aab-bbba-7843af8f177b.md` — вне репозитория, только на этом VPS.
+Ниже то, чего в плане нет или что нужно помнить при его выполнении.
 
-## Этап 10, 2026-10-21
+## Current state
 
-**Техническая часть и инструментальная приёмка выполнены. Языковая часть KZ открыта.**
-Работа по `docs/specs/groq-migration.md` и `docs/plans/groq-migration.md`.
-Полный отчёт: [Groq этап 10](../operations/groq-stage10-2026-10-21.md).
+- Код проекта не менялся. Боевой бот работает на `07c566f` (контейнеры `terricon-events-bot-app-1`, `-db-1` healthy).
+- Этап 0 выполнен частично:
+  - готово: копия базы в `backups/pre-v2/`, восстановление проверено;
+  - не готово: `docs/specs/v2.md`, `docs/plans/v2.md`, полный прогон тестов с PostgreSQL.
+- Пользователь остановил этап 0 на середине и попросил продолжить в новой сессии. Начатый прогон тестов прерван,
+  результата нет; временный контейнер `terricon-v2-test-db` удалён. Фоновых процессов не осталось.
 
-- PostgreSQL guard до HTTP: общие RPM/TPM/RPD/TPD классификации и перевода,
-  rolling 60 с / 24 ч, атомарные резервы, actual usage reconciliation, unknown reserves,
-  account headers с учётом in-flight requests и durable 429 cooldown.
-- Новая миграция **0011_groq_shared_quota**, две quota-таблицы. Usage ledger и его
-  прежние физические SQL-имена сохранены. Runtime preflight/restore обновлены до 0011.
-- Defaults: `GROQ_RPM=24`, `GROQ_RPD=800`, `GROQ_TPM=6400`, `GROQ_TPD=160000`,
-  общий `GROQ_QUOTA_SCOPE=groq:default`. Account RPD 1000 / TPM 8000 подтверждены headers;
-  RPM 30 / TPD 200000 пользователь сверил на странице Limits. Запас 20% не гарантирует
-  доступность при произвольном расходе других приложений организации.
-- Classification prompt v3 определяет категории по предмету, а не аудитории.
-  Output allowance 512/2048 подобран по измерениям, reasoning учтён внутри output.
-  `json_validate_failed` безопасно преобразуется в `invalid_output` для retry.
-- Translation v4 точно сохраняет speaker и исходные null description/audience/speaker.
-  Свободный текст описания всё ещё требует языковой проверки: замечено изменение
-  написания имени внутри description, не устранённое копированием speaker.
-- Queue fallback 24 h имеет приоритет перед свежими quota denials. Первое ожидание
-  квоты не перезапускает срок queued задачи. Initial import 30 jobs, recovery/fallback
-  и настоящий restart отдельной PostgreSQL проверены.
+## Completed
 
-## Живая приёмка
+- Прочитан рабочий код в `src/`; основные спецификации и прежний handoff просмотрены выборочно.
+- Боевая база и логи изучены только на чтение, без вывода персональных данных.
+- Независимый аудит: Codex GPT-6.2 Sol (high). Критика самого плана: GPT-6.3 Astra (high). Подтвердившиеся по коду
+  замечания внесены в план.
 
-- Terricon API: 6/6 endpoint, 208 событий на локаль, invalid 0. Сохранены 24 реальных
-  события с метками **до inference**, RU-only/KZ-only/bilingual по 8 случаев. Автор
-  разметки — агент; независимая человеческая gold-оценка не заявляется.
-- Baseline v2: 18/24; четыре семантических расхождения и два HTTP 400. Сохранён отдельно.
-- V3: 23/24 с первой попытки, все 23 успешных ответа совпали с метками; один provider
-  `json_validate_failed`. Отдельный recovery дал 24/24 после одного повтора. Исходный
-  отказ сохранён, не считается успехом с первой попытки.
-- RU↔KZ: 8/8 валидных ответов, включая самый длинный реальный кейс; 5/5 synthetic edges
-  (instructions, long, null, URL/newline). После находки speaker сделан translation v4:
-  два живых направления и unit RED→GREEN подтвердили точное сохранение поля.
-- Median/p95 classification: 523/723 мс, translation: 766,5/1973 мс. За текущие 67 запросов
-  известный usage 64 ответов: 30557 input + 7392 output = 37949 tokens; reasoning 4254 внутри
-  output. У трёх HTTP 400 usage неизвестен, резерв сохранён. Реальный 429 не провоцировался.
-- По измеренному среднему импорт 208 с обеими официальными локалями оценивается
-  примерно в 140300 токенов; это прогноз, не AI-прогон всего архива. Если 208 событиям
-  нужен перевод, суммарно около 279600 токенов — выше дневного Free. Free не объявлен
-  достаточным для произвольных повторных импортов/неизвестной внешней нагрузки.
+## Key decisions
 
-## Проверки финального diff
+**Решения пользователя**
+- Цель: бот «для себя и знакомых» плюс портфолио с чистой архитектурой. Общий доступ открывать рано.
+- Функции 2.0: «Пойду» + напоминания (за сутки и за час), «было → стало», поиск. «В календарь» — на будущее.
+- Работа по этапам: после каждого показать результат и ждать «дальше» (договорённость из карточки проекта и плана).
+- Codex использовать можно, GPT-6.3 Astra разрешена явно.
+- Push и выкатка — только по отдельному разрешению.
 
-**266 passed** на отдельной PostgreSQL 17, без пропусков; Ruff/format 123 Python files,
-strict mypy 56 source files, offline lock, wheel/sdist, shell/diff — PASS.
-Docker `terricon-events-bot:stage10-test` пересобран после Python-исправлений,
-его preflight PASS с фиктивными внешними ключами на временной БД. Реальный restore
-подтвердил revision 0011 и 27 public tables; SQL после restore не менялся.
+**Технические решения агента (одобрены вместе с планом)**
+- Рефакторинг (этап 3) до функций (этап 4), хотя Astra советовала наоборот: функции затрагивают те же большие файлы.
+- B4: ждать Groq не больше 30 минут, затем слать по сохранённым категориям. При рабочем Groq сохраняется требование
+  «объединение старых и новых категорий» (`docs/specs/terricon-events-bot.md:221`).
+- B2/B3: дайджест собирать при первой отправке, потом части и язык не менять. Иначе повтор после частичной отправки
+  потеряет или задвоит части: `DeliveryWorker` продолжает по количеству `telegram_message_ids`.
+- B1 исправить раньше, чем уменьшать интервал синхронизации до 2 ч (E5).
+- Поиск — отдельный режим ввода: обычный текст при тикете `AWAITING_USER` уходит админу как ответ.
+- Healthcheck — возраст файла в `/tmp` (tmpfs в `compose.yaml` доступен для записи), обновлять только после commit heartbeat.
+- Не трогать: один процесс, APScheduler, outbox, резервный источник, квоты Groq, перевод.
 
-Независимое read-only review нашло Important 1: headers не учитывали другие in-flight
-резервы. Два RED (tokens/requests) → GREEN; дополнительно исправлены starvation,
-сброс 24 h deadline, json_validate_failed и speaker/null. Последний полный suite 266 PASS.
-Review minors fingerprint/resume и oversized calibration учтены. Повторного
-независимого review после исправлений не было.
+## Rejected approaches
 
-## Текущее рабочее дерево и runtime
+- Отправлять изменения сразу, совсем не ожидая Groq: подписчики новой категории потеряют уведомление.
+- Считать отменой `last_seen_at < starts_at`: событие могло пройти между опросами. Вместо этого хранить `hidden_at`.
+- Напоминания через outbox с пустым списком доставок: `_payload_chunks` запрещает пустой `delivery_ids`. Нужен
+  отдельный тип содержимого.
+- Репозитории поверх SQLAlchemy и переписывание с нуля: больше кода без пользы на этом масштабе.
+- Замена опроса очередей событиями: сами очереди почти не нагружают, расход создаёт healthcheck.
 
-- Этап 9 и прежние audits опубликованы в origin/main: code e175f15, docs 5c6c290.
-  По отдельному разрешению пользователя этап 10 опубликован в origin/main коммитом
-  `511e11dd237067625865ed786de78bc6b16eab4e`
-  (`feat: add durable Groq quotas and stage 10 acceptance`): 30 файлов.
-  Push без force; SHA независимо подтверждён `git ls-remote`, дерево после code push
-  чистое. Этот статус уточнён последующим коммитом документации; его SHA — текущий HEAD.
-  Production rollout не выполнялся.
-- Ключ, предоставленный пользователем для приёмки, вводился скрыто только в процессы,
-  в `.env`, код, отчёты или память не записан. `.env` не менялся.
-- Рабочая Compose-БД не менялась, миграция 0011 к ней не применялась; polling Terricon
-  не запускался. Нельзя запускать новый код на старой схеме без upgrade head.
-- Одноразовая PostgreSQL этапа 10 удалена после приёмки; проверочный Docker-образ
-  оставлен. Другие проекты/контейнеры не менялись. Ниже — историческая публикация
-  и исходные operations/audit результаты; актуальные изменения этапа 10 описаны выше.
+## Relevant files
 
-## Objective (исходные этапы 1–8)
+- `docs/specs/terricon-events-bot.md`, `docs/specs/hybrid-source-programs.md` — действующие требования.
+- `docs/operations/deployment.md` — копии, миграции, выкатка; пример cron для ежедневной копии.
+- `src/terricon_events_bot/runtime.py`, `compose.yaml`, `Dockerfile` — этап 1.
+- `src/terricon_events_bot/application/{sync,delivery,classification,broadcasts,admin,catalog,feedback,users}.py`,
+  `src/terricon_events_bot/telegram/{admin,router,feedback}.py`,
+  `src/terricon_events_bot/infrastructure/terricon/client.py` — баги этапа 2.
+- `src/terricon_events_bot/telegram/views.py` (1077 строк), `sync.py` (1028), `delivery.py` (991) — разделение на этапе 3.
+- `src/terricon_events_bot/application/operations.py:26` (`SCHEMA_REVISION`) и `scripts/restore-smoke.sh:13` —
+  обновлять с каждой миграцией. Текущая ревизия: `0013_default_subscriptions`.
 
-Спецификация `docs/specs/terricon-events-bot.md` и основной план
-`docs/plans/terricon-events-bot-v1.md` полностью сопоставлены с кодом, миграциями, тестами,
-Docker/runtime и operations-документацией. Найденные compliance- и hardening-расхождения
-устранены; оба постреализационных аудита завершены.
+**Тесты, закрепляющие нынешнее поведение** (номера строк взяты из ревью Astra, перед правкой проверить):
+- `tests/integration/test_delivery_service.py:264` — ожидание категорий (B4); `:529`, `:536`, `:868`, `:903`, `:964` —
+  содержимое до отправки и продолжение после сбоя (B2/B3);
+- `tests/integration/test_catalog_query.py:150` — скрытые события в архиве (B9);
+- `tests/unit/test_runtime.py:38` — список задач с `night_digest`;
+- `tests/unit/test_database.py`, `tests/unit/test_terricon_client.py` — используют удаляемые `SqlAlchemyUnitOfWork` и `fetch()`.
 
-## Git state — публикация 2026-10-21
+## Repository state
 
-- Исходная база: `1f0b955 feat: add administration and production runtime`.
-- Пользователь разрешил commit/push в существующий `origin/main`:
-  `git@github.com:DieLoves/TerriconEventsBot.git`. Перед публикацией выполнен fetch;
-  изменений на remote поверх исходной базы не было.
-- В публикацию входят operations-дополнения этапа 8, compliance/hardening, migration
-  `0010_hardening_queue_state`, assets, документация и Groq этап 9.
-- Код опубликован коммитом `e175f1512455d47d3ee2ada89534cd7ba0b865a8`
-  (`feat: migrate event AI to Groq and complete v1 hardening`), 85 файлов.
-  Push выполнен без force; SHA `refs/heads/main` независимо подтверждён через
-  `git ls-remote`. После code push рабочее дерево было чистым.
-- Этот handoff и статусы планов уточнены отдельным последующим коммитом документации;
-  его SHA определяется текущим HEAD. Старые аудиты и smoke-отчёт сохраняют исторические
-  результаты исходной приёмки.
-- `.env` игнорируется Git; его содержимое не выводилось и не менялось.
+- Ветка `main`, HEAD `07c566fcfc2561ec63045294253523bd67a752b4`, совпадает с локально известным `origin/main`. Веток для 2.0 ещё нет.
+- До сохранения handoff рабочее дерево было чистым. После сохранения изменён `docs/handoffs/`; изменение не закоммичено,
+  его удобно включить в ветку этапа 0.
+- `backups/` и `.env` в `.gitignore`. Значения `.env` не выводить, модели и сторонним сервисам не передавать.
 
-## Завершённые operations/audit-изменения после исходной базы
+## Validation
 
-- Добавлены host backup/rotation и isolated restore smoke, daily cron и production rollout
-  runbook.
-- Исправлена конкурентная блокировка broadcast claims: `FOR UPDATE SKIP LOCKED` блокирует
-  только `broadcast_deliveries`.
-- Feedback preview теперь показывает имя и `@username`; ответы администратора и закрытие тикета
-  используют locale пользователя. Список тикетов отражает текущую feedback-блокировку.
-- `/status` показывает состояние, число последовательных ошибок, последний успех и код ошибки
-  каждого Terricon endpoint.
-- Итоговый отчёт рассылки считает получателей, для которых потребовался transient retry.
-- Зарегистрирован отдельный cron job выпуска накопленного ночного дайджеста во время окончания
-  quiet hours.
-- Долгие GPT/outbox/broadcast-сбои агрегируются и дедуплицируются в `admin_alerts`.
-- Повторяющаяся недоступность PostgreSQL вызывает сгруппированный прямой runtime-alert, так как
-  сохранить его в недоступной БД невозможно.
-- Добавлены нейтральные общие bitmap-assets главного меню и всех девяти категорий без логотипов,
-  текста или утверждения официального статуса.
-- Materialization уведомлений ждёт завершения классификации, поэтому важное изменение выбирает
-  подписчиков по финальному объединению старых и новых категорий без гонки с GPT worker.
-- Feedback preview гарантированно укладывается в Telegram text limit после HTML-экранирования,
-  не обрезая сохраняемый текст обращения.
-- Первый runtime sync получает audit-trigger `startup`, последующие — `scheduled`.
-- Получатели broadcast материализуются атомарным `INSERT ... SELECT` без загрузки всех user ID
-  в память приложения.
-- Из финального Docker image удалён неиспользуемый `pip` и его уязвимый vendored-код.
-- Корректирующий план сохранён в
-  `docs/plans/terricon-events-bot-v1-compliance-audit.md` и отмечен завершённым.
-- Hardening-план сохранён в `docs/plans/terricon-events-bot-v1-hardening-audit.md` и отмечен
-  завершённым.
+Всё выполнено 2026-12-23 на `07c566f`.
 
-## Validation (до перехода на Groq, историческая проверка)
+| Проверка | Итог | Подробности |
+|---|---|---|
+| `pytest` без `TEST_DATABASE_URL` | PASSED, неполно | 219 прошли, 109 интеграционных пропущены |
+| Интеграционные тесты с PostgreSQL | UNKNOWN | Прогон остановлен вскоре после старта |
+| `ruff check` | PASSED | |
+| `ruff format --check .` | **FAILED** | 1 файл: `alembic/versions/0012_hybrid_source.py`. Исправить до включения CI |
+| `mypy` | NOT RUN | Стоял в очереди после прерванного прогона |
+| `scripts/backup.sh` | PASSED | Дамп 278 589 байт в `backups/pre-v2/` |
+| `scripts/restore-smoke.sh` | PASSED | Ревизия `0013_default_subscriptions`, 27 таблиц |
 
-- Полный PostgreSQL 17 test suite: `209 passed`.
-- Ruff check и Ruff format check: passed (`112 files`).
-- mypy strict: passed (`53 source files`).
-- `uv lock --offline --check`, `bash -n` и `git diff --check`: passed.
-- `pip-audit` production dependency set: известных уязвимостей нет.
-- Trivy scan фактического runtime rootfs: 0 исправляемых HIGH/CRITICAL находок для Debian 13.7
-  и Python-пакетов.
-- Docker Compose config и application image build: passed; runtime работает без `pip`.
-- Container migrations, preflight и healthcheck: passed; healthcheck вернул database/schema/
-  heartbeat = true.
-- Реальный backup/restore smoke: revision `0010_hardening_queue_state`, 25 public tables.
-- Read-only live Terricon smoke: шесть endpoint успешны; на момент проверки каждый вернул
-  0 записей и 0 невалидных записей с первой попытки.
-- Временный backup и одноразовый PostgreSQL-контейнер после smoke удалены.
+**Исходные замеры для сравнения после этапа 1**
+- `cpu.stat` контейнера: `usage_usec` 67 824 789 039 за ~448 000 с, около 15% одного ядра.
+- Импорт `terricon_events_bot.runtime`: 4,0–4,8 с CPU и 197 МБ RSS; только `asyncpg`: 0,46 с и 28 МБ.
+- Полный `terricon-healthcheck`: 5–7 с при таймауте 10 с. Логи: ~330 тыс. строк, 90 МБ.
 
-## Проверка перед публикацией 2026-10-21
+**Боевые данные:** 2 пользователя, 307 событий, предстоящих 0; классификация 307 completed; outbox 25 sent, ошибок нет;
+все события имеют официальные RU и KZ. `eventsByStage?lang=ru` отдал группы 77 + 229 записей за ~3 с.
 
-- Полный suite повторён на отдельной PostgreSQL 17: **235 passed**, без пропусков.
-- Ruff check/format (116 Python-файлов), mypy strict (53 source files), lock,
-  `bash -n scripts/backup.sh scripts/restore-smoke.sh` и diff check — PASS.
-- Ранее в этой сессии собран и проверен Docker-образ с Groq SDK без OpenAI SDK;
-  после этого production-код не менялся. Security scans и backup/restore из
-  исторической секции перед этим push повторно не запускались.
-- В публикации отсутствуют `.env`, venv, backups и сборочные артефакты.
-  Автоматический поиск известных форматов API-ключей/private keys по кандидатам
-  коммита не нашёл совпадений; память вне проекта не публиковалась.
+## Known issues / blockers
 
-## Expected launch gates
+- Баги B1–B14 выведены из кода и **не воспроизведены тестами**; каждое исправление начинать с падающего теста.
+  B12 (взаимная блокировка) — предположение, нужен конкурентный тест.
+- Автоматических копий базы нет: crontab пользователя пуст, предыдущая копия от 30.10. **Открытый вопрос пользователю:**
+  где хранить вторую копию вне VPS; агент предложил ежедневно забирать её на Windows-компьютер, ответа ещё нет.
+- `ADMIN_CHAT_ID` может быть группой: ограничение админских команд (B6) не должно сломать кнопки обращений в этом чате.
+- Старый образ не запустится на новой схеме, поэтому откат после миграции — восстановление дампа.
+- VPS: 2 vCPU, ~4 ГБ, есть подкачка; диск занят на 88% (свободно 11 ГБ). Рядом работают другие проекты, их не трогать.
+- Ошибки `Bad Gateway` от Telegram около 01:11 UTC возникают на стороне Telegram, бот восстанавливается сам.
+- Новые казахские строки требуют проверки носителем языка.
 
-- `locales/kz.yaml` до ревью 2026-10-21 содержал TODO-шаблоны с RU fallback; теперь заполнен.
-  Public mode остаётся заблокирован автоматической проверкой до пользовательской верификации KZ.
-- Реальные Telegram-вызовы не выполнялись. Техническая приёмка Groq этапа 10
-  выполнена; независимая языковая проверка KZ и написания имён внутри description
-  остаётся открытой. Метрики и ограничения описаны в отчёте этапа 10.
-- Production rollout не выполнялся; для него нужны отдельное разрешение и доступ к VPS.
+## Remaining work
 
-## Runtime state
+1. Этап 0: спецификация, план в репозитории, исходный прогон тестов.
+2. Этап 1: E1 healthcheck, E2 ежедневные копии, E3 логи, E4 CI.
+3. Этап 2: баги B1–B14 и E5. Начать с приватности и потери уведомлений: B6/B11, B4, B13.
+4. Этап 3: разделение больших модулей без изменения поведения.
+5. Этап 4: «было → стало», «Пойду» с напоминаниями, поиск, мелочи интерфейса.
+6. Этап 5: документация, независимое ревью, выкатка 2.0.0.
 
-- Локальная Compose-БД запущена и healthy; application container не запускался в polling mode.
-- На проверке 2026-10-21 контейнер `terricon-events-bot-db-1` healthy; приложение
-  Terricon не запущено. Старого `terricon-hardening-test-db` больше нет.
-- Проверочный образ `terricon-events-bot:groq-test` собран; production-контейнеры
-  не пересоздавались. Одноразовая PostgreSQL публикационного gate удалена после тестов.
-- Остальные проекты и их контейнеры не менялись.
+**Как запускать полные тесты:** одноразовый `postgres:17-alpine` с tmpfs и портом только на `127.0.0.1`; адрес передать в
+`TEST_DATABASE_URL` (`postgresql+asyncpg://…`). Фикстура делает `downgrade base`, поэтому **никогда не указывать боевую
+базу**. Юнит-тесты и две половины интеграционных можно запускать параллельно, каждой половине своя база.
+После прогона удалить свой контейнер.
 
-## Next step
+## Next recommended step
 
-Закрыть языковую часть этапа 10: независимая проверка KZ и решение о точном
-сохранении имён внутри свободного description (пример real-9698: Серикова→Серікова).
-Структурированное поле speaker уже сохраняется точно; метки 24 классификаций
-заморожены и после inference не менялись. Не расширять эвристику имён без проверки.
-
-Этап 10 опубликован по запросу пользователя; языковой gate остаётся открытым.
-Production rollout требует отдельного поручения. Перед запуском: настроенный пользователем
-GROQ_API_KEY, обычный backup/build/migrate до 0011/preflight; не сбрасывать quota state
-и не менять scope при рестарте. Public KZ UI gate исходной спецификации сохраняется.
-
-## Проверка перед публикацией этапа 10
-
-- На отдельной PostgreSQL 17 повторён весь suite: **266 passed**, без пропусков.
-- Ruff check/format (123 Python-файла), strict mypy (56 source files), offline lock,
-  shell syntax и staged diff check — PASS. Код после этой проверки не менялся.
-- В 30 файлах публикации отсутствуют `.env`, venv, backups, dist и память вне проекта.
-  Поиск известных форматов API-ключей/private keys по staged blobs — без совпадений;
-  ключ для прежних live-тестов не сохранён. Новые живые AI-вызовы не выполнялись.
-- Одноразовая публикационная testPG и её volume удалены. Docker/restore/live evidence
-  сохранены из инструментальной приёмки, перед push повторно не запускались.
-- Remote main перед code push совпадал с базой 5c6c290; после push подтверждён code SHA
-  511e11d. Последующий коммит статуса также проверяется на remote после публикации.
+Завершить этап 0 в новой ветке от `main`: прочитать план по пути из раздела Objective, создать `docs/specs/v2.md` и
+`docs/plans/v2.md`, прогнать все тесты на одноразовой PostgreSQL 17 и `mypy`.
+Критерий: оба документа в репозитории, все 328 тестов выполнены без пропусков, результаты тестов и `mypy` записаны;
+затем показать итог пользователю и остановиться до его «дальше».

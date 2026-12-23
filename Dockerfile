@@ -16,6 +16,7 @@ RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-edi
 
 FROM python:3.13-slim AS runtime
 ENV PATH=/opt/venv/bin:$PATH \
+    HEARTBEAT_FILE=/tmp/terricon-heartbeat \
     PROJECT_ROOT=/app \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -28,6 +29,6 @@ COPY alembic ./alembic
 COPY assets ./assets
 COPY locales ./locales
 USER app
-HEALTHCHECK --interval=30s --timeout=10s --start-period=45s --retries=3 \
-    CMD ["terricon-healthcheck"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD test -n "$(find "$HEARTBEAT_FILE" -newermt '90 seconds ago' 2>/dev/null)"
 CMD ["terricon-bot"]

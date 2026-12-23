@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
+from time import monotonic
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
@@ -148,14 +149,43 @@ class SyncService:
         self._fallback_alert_after = fallback_alert_after
 
     async def run(self, trigger: SyncTrigger) -> SyncResult:
+        started = monotonic()
         cycle = await self._fetch_cycle()
+        summary: dict[str, object] = {"trigger": trigger.value, "source": cycle.source.value}
+        try:
+            result = await self._record_cycle(trigger, cycle)
+        except Exception as error:
+            self._logger.error(
+                "Sync finished",
+                extra={
+                    **summary,
+                    "status": SyncRunStatus.FAILED.value,
+                    "error_code": type(error).__name__,
+                    "duration_seconds": round(monotonic() - started, 1),
+                },
+            )
+            raise
+        self._logger.info(
+            "Sync finished",
+            extra={
+                **summary,
+                "status": result.status.value,
+                "records_seen": result.records_seen,
+                "created_events": result.created_events,
+                "updated_events": result.updated_events,
+                "hidden_events": result.hidden_events,
+                "duration_seconds": round(monotonic() - started, 1),
+            },
+        )
+        return result
+
+    async def _record_cycle(self, trigger: SyncTrigger, cycle: _Cycle) -> SyncResult:
         now = self._normalized_now()
         sync_run_id = await self._create_run_audit(trigger, cycle, now)
         try:
             async with self._session_factory() as session:
                 async with session.begin():
-                    result = await self._persist_cycle(session, sync_run_id, cycle, now)
-            return result
+                    return await self._persist_cycle(session, sync_run_id, cycle, now)
         except Exception as error:
             self._logger.exception(
                 "Sync database transaction failed",
