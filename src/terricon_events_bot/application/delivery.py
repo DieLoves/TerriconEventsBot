@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -50,6 +51,7 @@ from terricon_events_bot.infrastructure.terricon.normalization import (
 )
 from terricon_events_bot.localization import LocalizationCatalog
 
+_LOGGER = logging.getLogger(__name__)
 _TELEGRAM_TEXT_LIMIT = 4096
 _SAFE_TEXT_LIMIT = 4000
 _TITLE_LIMIT = 500
@@ -328,36 +330,51 @@ def digest_entry_type(
 
 
 def _delivery_is_held() -> ColumnElement[bool]:
-    """The event has a change nobody has been assigned yet, so its story is incomplete.
+    """The delivery has to wait for something else about its event.
 
-    A digest assembled now would contradict the event or lose what that change completes.
+    Either the event has a change nobody has been assigned yet: a digest assembled now would
+    contradict the event or lose what that change completes. Or an earlier message about the
+    event is still on its way to the user in an assembled batch and must not be overtaken.
     """
-    return (
-        select(DomainChange.id)
+    waiting_change = select(DomainChange.id).where(
+        DomainChange.event_id == NotificationDelivery.event_id,
+        DomainChange.materialized_at.is_(None),
+    )
+    earlier = aliased(NotificationDelivery)
+    batch = aliased(NotificationOutbox)
+    unfinished_message = (
+        select(earlier.id)
+        .join(batch, batch.id == earlier.outbox_id)
         .where(
-            DomainChange.event_id == NotificationDelivery.event_id,
-            DomainChange.materialized_at.is_(None),
+            earlier.user_id == NotificationDelivery.user_id,
+            earlier.event_id == NotificationDelivery.event_id,
+            # The part with this event may have been sent already.
+            earlier.status.not_in(_CLOSED_DELIVERY),
+            batch.status.in_((DeliveryStatus.PROCESSING, DeliveryStatus.RETRY_WAIT)),
+            ~batch.payload.contains(_UNASSEMBLED),
         )
-        .correlate(NotificationDelivery)
-        .exists()
+    )
+    return or_(
+        waiting_change.correlate(NotificationDelivery).exists(),
+        unfinished_message.correlate(NotificationDelivery).exists(),
     )
 
 
 def _event_is_unannounced() -> ColumnElement[bool]:
-    """The user's announcement of the event was skipped and nothing else reached them."""
+    """The announcement was skipped or failed and nothing else about the event was sent."""
     other = aliased(NotificationDelivery)
     same_event = and_(
         other.user_id == NotificationDelivery.user_id,
         other.event_id == NotificationDelivery.event_id,
     )
-    skipped_announcement = select(other.id).where(
+    lost_announcement = select(other.id).where(
         same_event,
         other.notification_type == NotificationType.NEW_EVENT,
-        other.status == DeliveryStatus.SKIPPED,
+        other.status.in_((DeliveryStatus.SKIPPED, DeliveryStatus.FAILED)),
     )
     sent = select(other.id).where(same_event, other.status == DeliveryStatus.SENT)
     return and_(
-        skipped_announcement.correlate(NotificationDelivery).exists(),
+        lost_announcement.correlate(NotificationDelivery).exists(),
         ~sent.correlate(NotificationDelivery).exists(),
     )
 
@@ -457,7 +474,7 @@ class OutboxService:
                     change.materialized_at = now
                 await session.flush()
                 # Not only the recipients of these changes: a delivery held earlier is free
-                # once its event has no waiting changes, whoever those were for.
+                # once nothing about its event is waiting, whoever that was for.
                 user_ids = tuple(
                     (
                         await session.scalars(
@@ -669,9 +686,22 @@ class DeliveryWorker:
             raise ValueError("Delivery batch limit must be positive")
         outbox_ids = await self._claim(limit)
         counts: defaultdict[str, int] = defaultdict(int)
+        errors: list[Exception] = []
         for outbox_id in outbox_ids:
-            outcome = await self._deliver(outbox_id)
-            counts[outcome] += 1
+            # The other claimed batches must not wait for their lease because of this one.
+            try:
+                outcome = await self._deliver(outbox_id)
+            except Exception as error:
+                errors.append(error)
+            else:
+                counts[outcome] += 1
+        if errors:
+            for other in errors[1:]:
+                _LOGGER.error(
+                    "Another digest failed in the same run",
+                    extra={"error_code": type(other).__name__},
+                )
+            raise errors[0]
         return DeliveryBatchResult(
             claimed=len(outbox_ids),
             sent=counts["sent"],
@@ -1065,7 +1095,7 @@ class DeliveryWorker:
         async with self._session_factory() as session:
             async with session.begin():
                 outbox = await session.get(NotificationOutbox, outbox_id, with_for_update=True)
-                if outbox is None:
+                if outbox is None or outbox.status is not DeliveryStatus.PROCESSING:
                     return
                 outbox.status = DeliveryStatus.FAILED
                 outbox.locked_at = None
