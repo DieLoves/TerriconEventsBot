@@ -34,7 +34,7 @@ BACKUP_DIR=/var/backups/terricon-events-bot ./scripts/backup.sh
 ## Проверка восстановления
 
 Проверка поднимает изолированный временный PostgreSQL 17 на `tmpfs`, восстанавливает архив,
-проверяет точный Alembic revision `0018_hidden_at` и наличие не менее 26 публичных
+проверяет точный Alembic revision `0019_menu_photo` и наличие не менее 26 публичных
 таблиц, затем всегда удаляет контейнер. Production database и её volume не изменяются.
 
 Последний архив из `BACKUP_DIR`:

@@ -14,6 +14,7 @@ from aiogram.types import (
     InputMediaPhoto,
     LinkPreviewOptions,
 )
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from terricon_events_bot.infrastructure.models import User
@@ -71,15 +72,20 @@ class ScreenRenderer:
                 raise LookupError("User does not exist")
             old_chat_id = user.current_menu_chat_id
             old_message_id = user.current_menu_message_id
+            old_is_photo = user.current_menu_is_photo
         image = screen.image if len(screen.text) <= _CAPTION_LIMIT else None
 
-        if not fresh and old_chat_id == chat_id and old_message_id is not None:
+        # Telegram cannot turn a photo message into a text one.
+        editable = image is not None or not old_is_photo
+        if not fresh and editable and old_chat_id == chat_id and old_message_id is not None:
             edited = await self._try_edit(chat_id, old_message_id, screen, image)
             if edited:
+                if image is not None and not old_is_photo:
+                    await self._remember_photo(user_id)
                 return old_message_id
 
         try:
-            new_message_id = await self._send(chat_id, screen, image)
+            new_message_id, is_photo = await self._send(chat_id, screen, image)
             async with self._session_factory() as session:
                 async with session.begin():
                     user = await session.get(User, user_id, with_for_update=True)
@@ -87,6 +93,7 @@ class ScreenRenderer:
                         raise LookupError("User does not exist")
                     user.current_menu_chat_id = chat_id
                     user.current_menu_message_id = new_message_id
+                    user.current_menu_is_photo = is_photo
                     if old_chat_id is not None and old_message_id is not None:
                         old_message = (old_chat_id, old_message_id)
         except Exception:
@@ -140,7 +147,8 @@ class ScreenRenderer:
         chat_id: int,
         screen: Screen,
         image: str | Path | None,
-    ) -> int:
+    ) -> tuple[int, bool]:
+        """Send the screen; return the message ID and whether it became a photo."""
         if image is not None:
             try:
                 message = await self._bot.send_photo(
@@ -151,7 +159,7 @@ class ScreenRenderer:
                     reply_markup=screen.keyboard,
                 )
                 self._remember_upload(image, message)
-                return message.message_id
+                return message.message_id, True
             except TelegramAPIError:
                 self._forget_upload(image)
         message = await self._bot.send_message(
@@ -161,7 +169,14 @@ class ScreenRenderer:
             reply_markup=screen.keyboard,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
-        return message.message_id
+        return message.message_id, False
+
+    async def _remember_photo(self, user_id: int) -> None:
+        async with self._session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(User).where(User.id == user_id).values(current_menu_is_photo=True)
+                )
 
     async def _try_delete(self, chat_id: int, message_id: int) -> None:
         try:

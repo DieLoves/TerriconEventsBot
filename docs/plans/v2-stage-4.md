@@ -40,10 +40,10 @@
   `DigestEntry.changed_fields` удаляется.
   Тесты: дата в одном году и в разных; формат; пропавший адрес словами; название на языке получателя; замена ссылки без
   самих ссылок; вернувшееся событие; изменение только на другом языке.
-- [ ] **2. Экран с фото.** Миграция `0019_menu_photo`: `users.current_menu_is_photo`. `ScreenRenderer` помнит, чем был
+- [x] **2. Экран с фото.** Миграция `0019_menu_photo`: `users.current_menu_is_photo`. `ScreenRenderer` помнит, чем был
   экран, и вместо правки фото в текст сразу отправляет новый.
   Тесты: фото → текст без вызова правки; фото → фото правится; отправка фото не удалась — записан текст.
-- [ ] **3. Пустой каталог.** `events.empty_upcoming`, `events.empty_archive`; категория считается фильтром.
+- [x] **3. Пустой каталог.** `events.empty_upcoming`, `events.empty_archive`; категория считается фильтром.
 - [ ] **4. «Пойду» и «Мои события».** Миграция `0020_event_attendance`: таблица (пользователь, событие, время отметки).
   `application/attendance.py`: `AttendanceService.status(user_id, event_id) -> bool | None` (`None` — кнопки нет) и
   `set(user_id, event_id, going) -> bool`. `CatalogScope.ATTENDING`, `NavigationView.MY_EVENTS`,

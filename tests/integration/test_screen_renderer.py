@@ -89,6 +89,7 @@ async def add_user(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     current_message: int | None,
+    is_photo: bool = False,
 ) -> int:
     async with session_factory() as session:
         async with session.begin():
@@ -96,6 +97,7 @@ async def add_user(
                 telegram_id=100,
                 current_menu_chat_id=10 if current_message is not None else None,
                 current_menu_message_id=current_message,
+                current_menu_is_photo=is_photo,
             )
             session.add(user)
             await session.flush()
@@ -190,3 +192,67 @@ async def test_local_menu_image_is_uploaded_once_and_reused_by_file_id(
     assert [name for name, _ in bot.calls] == ["send_photo", "edit_media"]
     assert isinstance(bot.calls[0][1]["photo"], FSInputFile)
     assert bot.calls[1][1]["media"].media == "uploaded-id"
+
+
+async def shown_as_photo(session_factory: async_sessionmaker[AsyncSession], user_id: int) -> bool:
+    async with session_factory() as session:
+        user = await session.get_one(User, user_id)
+        return user.current_menu_is_photo
+
+
+@pytest.mark.asyncio
+async def test_photo_screen_is_replaced_by_a_text_one_without_an_edit_attempt(
+    renderer_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = renderer_database
+    user_id = await add_user(session_factory, current_message=None)
+    bot = FakeBot()
+    renderer = ScreenRenderer(cast(Bot, bot), session_factory)
+
+    await renderer.render(user_id, 10, screen(image="https://example.test/poster"))
+    assert await shown_as_photo(session_factory, user_id)
+    await renderer.render(user_id, 10, screen())
+
+    assert [name for name, _ in bot.calls] == ["send_photo", "send_message", "delete"]
+    assert not await shown_as_photo(session_factory, user_id)
+
+
+@pytest.mark.asyncio
+async def test_text_screen_edited_into_a_photo_is_remembered_as_a_photo(
+    renderer_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = renderer_database
+    user_id = await add_user(session_factory, current_message=11)
+    bot = FakeBot()
+    renderer = ScreenRenderer(cast(Bot, bot), session_factory)
+
+    await renderer.render(user_id, 10, screen(image="https://example.test/poster"))
+
+    assert [name for name, _ in bot.calls] == ["edit_media"]
+    assert await shown_as_photo(session_factory, user_id)
+
+
+@pytest.mark.asyncio
+async def test_photo_that_could_not_be_sent_leaves_an_editable_text_screen(
+    renderer_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = renderer_database
+    user_id = await add_user(session_factory, current_message=11, is_photo=True)
+    bot = FakeBot(
+        edit_error=bad_request("wrong file identifier"),
+        photo_error=bad_request("wrong file identifier", photo=True),
+    )
+    renderer = ScreenRenderer(cast(Bot, bot), session_factory)
+
+    await renderer.render(user_id, 10, screen(image="https://example.test/broken"))
+    bot.edit_error = None
+    await renderer.render(user_id, 10, screen())
+
+    assert [name for name, _ in bot.calls] == [
+        "edit_media",
+        "send_photo",
+        "send_message",
+        "delete",
+        "edit_text",
+    ]
+    assert not await shown_as_photo(session_factory, user_id)
