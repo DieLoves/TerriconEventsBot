@@ -8,6 +8,7 @@ from groq import AsyncGroq
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from terricon_events_bot.application.admin import AdminService
+from terricon_events_bot.application.attendance import AttendanceService
 from terricon_events_bot.application.broadcasts import BroadcastService, BroadcastWorker
 from terricon_events_bot.application.catalog import CatalogQuery, CatalogStateStore
 from terricon_events_bot.application.classification import (
@@ -206,6 +207,7 @@ def build_foundation(settings: Settings, project_root: Path) -> Foundation:
         catalog_state,
         screen_renderer,
         telegram_views,
+        AttendanceService(session_factory),
         feedback=feedback_controller,
     )
     admin_router = build_admin_router(

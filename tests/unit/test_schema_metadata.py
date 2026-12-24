@@ -16,6 +16,7 @@ EXPECTED_TABLES = {
     "broadcast_localizations",
     "broadcasts",
     "domain_changes",
+    "event_attendance",
     "event_categories",
     "event_classifications",
     "event_localizations",
@@ -93,7 +94,7 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
     revisions = list(scripts.walk_revisions(base="base", head="heads"))
 
-    assert scripts.get_heads() == ["0019_menu_photo"]
+    assert scripts.get_heads() == ["0020_event_attendance"]
     assert [revision.revision for revision in reversed(revisions)] == [
         "0001_core",
         "0002_sync_subscriptions",
@@ -114,6 +115,7 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
         "0017_broadcast_locale",
         "0018_hidden_at",
         "0019_menu_photo",
+        "0020_event_attendance",
     ]
 
 

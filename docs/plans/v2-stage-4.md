@@ -44,7 +44,7 @@
   экран, и вместо правки фото в текст сразу отправляет новый.
   Тесты: фото → текст без вызова правки; фото → фото правится; отправка фото не удалась — записан текст.
 - [x] **3. Пустой каталог.** `events.empty_upcoming`, `events.empty_archive`; категория считается фильтром.
-- [ ] **4. «Пойду» и «Мои события».** Миграция `0020_event_attendance`: таблица (пользователь, событие, время отметки).
+- [x] **4. «Пойду» и «Мои события».** Миграция `0020_event_attendance`: таблица (пользователь, событие, время отметки).
   `application/attendance.py`: `AttendanceService.status(user_id, event_id) -> bool | None` (`None` — кнопки нет) и
   `set(user_id, event_id, going) -> bool`. `CatalogScope.ATTENDING`, `NavigationView.MY_EVENTS`,
   `AttendanceCallback(event_id, going, list_page)`. `CatalogStateStore` откладывает фильтры каждого раздела отдельно и

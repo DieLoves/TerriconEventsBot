@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from aiogram.types import CallbackQuery
 
+from terricon_events_bot.application.attendance import AttendanceService
 from terricon_events_bot.application.catalog import CatalogQuery, CatalogStateStore
 from terricon_events_bot.application.subscriptions import (
     SubscriptionService,
@@ -37,6 +38,7 @@ from terricon_events_bot.infrastructure.assets import AssetResolver
 from terricon_events_bot.infrastructure.models import User
 from terricon_events_bot.localization import LocalizationCatalog
 from terricon_events_bot.telegram.callbacks import (
+    AttendanceCallback,
     CatalogCategoryCallback,
     CatalogResetCallback,
     CatalogSectionCallback,
@@ -61,6 +63,13 @@ class FakeCallback:
         self.bot = object()
         self.message = SimpleNamespace(chat=SimpleNamespace(id=10))
         self.answer = AsyncMock()
+
+
+def attendance_mock() -> Mock:
+    attendance = Mock(spec=AttendanceService)
+    attendance.status = AsyncMock(return_value=False)
+    attendance.set = AsyncMock()
+    return attendance
 
 
 def controller(
@@ -99,6 +108,7 @@ def controller(
             cast(CatalogStateStore, state_store),
             cast(ScreenRenderer, renderer),
             views,
+            cast(AttendanceService, attendance_mock()),
             feedback,
         ),
         subscriptions,
@@ -472,3 +482,45 @@ async def test_notification_button_for_a_removed_event_explains_it_is_unavailabl
         assert renderer.render.await_args.kwargs == {"fresh": True}
 
     state_store.save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_marking_attendance_stores_it_and_shows_the_same_card(tmp_path: Path) -> None:
+    handler, _, catalog, state_store, renderer = controller(tmp_path)
+    attendance = cast(Any, handler)._attendance
+    attendance.status.return_value = True
+    state_store.load.return_value = CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
+    catalog.list.return_value = page()
+    catalog.get.return_value = details()
+    catalog.adjacent_ids = AsyncMock(return_value=(None, None))
+
+    await handler.attend(
+        cast(CallbackQuery, FakeCallback()),
+        AttendanceCallback(event_id=1, going=True, list_page=1),
+        current_user(),
+    )
+
+    attendance.set.assert_awaited_once_with(1, 1, going=True)
+    screen = renderer.render.await_args.args[2]
+    assert "Notified event" in screen.text
+    assert "✅ Вы идёте · отменить" in [
+        button.text for row in screen.keyboard.inline_keyboard for button in row
+    ]
+
+
+@pytest.mark.asyncio
+async def test_removing_the_mark_in_my_events_returns_to_the_list(tmp_path: Path) -> None:
+    handler, _, catalog, state_store, renderer = controller(tmp_path)
+    mine = CatalogState(CatalogFilter.default(CatalogSection.UPCOMING, CatalogScope.ATTENDING))
+    state_store.load.return_value = mine
+    catalog.list.return_value = CatalogPage(items=(), page=1, pages=1, total=0, stale=False)
+
+    await handler.attend(
+        cast(CallbackQuery, FakeCallback()),
+        AttendanceCallback(event_id=1, going=False, list_page=2),
+        current_user(),
+    )
+
+    assert catalog.list.await_args.args == (mine.filters, Locale.RU, 2)
+    assert catalog.list.await_args.kwargs == {"user_id": 1}
+    assert renderer.render.await_args.args[2].text.startswith("<b>🙋 Мои события</b>")

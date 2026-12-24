@@ -20,6 +20,7 @@ from terricon_events_bot.domain.event_kinds import (
 from terricon_events_bot.domain.links import registration_link
 from terricon_events_bot.infrastructure.models import User
 from terricon_events_bot.telegram.callbacks import (
+    AttendanceCallback,
     CatalogPageCallback,
     EventAction,
     EventCallback,
@@ -39,7 +40,9 @@ class EventViews(ViewBase):
         page: int,
         previous: tuple[int, int] | None,
         following: tuple[int, int] | None,
+        attending: bool | None = None,
     ) -> Screen:
+        """Show the event; ``attending`` is None when there is nothing to attend."""
         locale = user.locale
         kind = event_kind(event.event_type)
         program = is_program(event.event_type)
@@ -100,6 +103,20 @@ class EventViews(ViewBase):
         external = self._external_button(locale, state.filters.section, event, program=program)
         if external is not None:
             rows.append((external,))
+        if attending is not None:
+            label = (
+                f"✅ {self._text(locale, 'attendance.unmark')}"
+                if attending
+                else f"🙋 {self._text(locale, 'attendance.mark')}"
+            )
+            rows.append(
+                (
+                    self._callback_button(
+                        label,
+                        AttendanceCallback(event_id=event.id, going=not attending, list_page=page),
+                    ),
+                )
+            )
         navigation: list[InlineKeyboardButton] = []
         if previous is not None:
             navigation.append(

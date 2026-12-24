@@ -16,6 +16,7 @@ from terricon_events_bot.domain.enums import (
 from terricon_events_bot.telegram.callbacks import (
     AdminTicketAction,
     AdminTicketCallback,
+    AttendanceCallback,
     BroadcastAction,
     BroadcastActionCallback,
     BroadcastAudienceCallback,
@@ -62,6 +63,7 @@ def test_callback_contracts_round_trip_stable_codes_and_fit_telegram_limit() -> 
             content_page=99,
         ),
         NotificationEventCallback(event_id=9_223_372_036_854_775_807),
+        AttendanceCallback(event_id=9_223_372_036_854_775_807, going=False, list_page=99),
         SubscriptionAllCallback(),
         SubscriptionCategoryCallback(category=CategorySlug.SOFT_SKILLS_LANGUAGES),
         FeedbackKindCallback(kind=FeedbackKind.ERROR),

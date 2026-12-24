@@ -14,10 +14,12 @@ from terricon_events_bot.domain.event_kinds import PROGRAM_KINDS, EventKind
 
 
 class CatalogScope(StrEnum):
-    """Main menu section: ordinary events, or accelerator/incubator/course programs."""
+    """List of the catalog: a section of the main menu with its own filters and page."""
 
     EVENTS = "e"
     PROGRAMS = "p"
+    # Upcoming events the user is going to; has no filters.
+    ATTENDING = "m"
 
 
 class CatalogSection(StrEnum):

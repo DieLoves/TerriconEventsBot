@@ -105,6 +105,7 @@ def build_application(
             cast(CatalogStateStore, Mock(spec=CatalogStateStore)),
             cast(ScreenRenderer, renderer),
             views,
+            cast(Any, Mock()),
         )
     )
     dispatcher = Dispatcher()

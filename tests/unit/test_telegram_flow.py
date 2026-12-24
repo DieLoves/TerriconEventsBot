@@ -101,6 +101,7 @@ async def test_start_and_locale_callback_flow_through_router_middleware(tmp_path
         cast(CatalogStateStore, state_store),
         cast(ScreenRenderer, renderer),
         views,
+        cast(Any, Mock()),
         UserContextMiddleware(cast(UserService, users), localizations),
     )
     middleware = UserContextMiddleware(cast(UserService, users), localizations)

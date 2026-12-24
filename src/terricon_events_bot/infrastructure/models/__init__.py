@@ -1,4 +1,5 @@
 from terricon_events_bot.infrastructure.models.ai_quota import AIQuotaReservation, AIQuotaState
+from terricon_events_bot.infrastructure.models.attendance import EventAttendance
 from terricon_events_bot.infrastructure.models.broadcast import (
     Broadcast,
     BroadcastDelivery,
@@ -50,6 +51,7 @@ __all__ = [
     "BroadcastLocalization",
     "DomainChange",
     "Event",
+    "EventAttendance",
     "EventCategory",
     "EventClassification",
     "EventLocalization",

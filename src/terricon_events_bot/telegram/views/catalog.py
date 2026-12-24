@@ -90,6 +90,8 @@ class CatalogViews(ViewBase):
     def catalog_list(self, user: User, state: CatalogState, page: CatalogPage) -> Screen:
         if state.filters.scope is CatalogScope.PROGRAMS:
             return self._programs_list(user, state, page)
+        if state.filters.scope is CatalogScope.ATTENDING:
+            return self._my_events_list(user, page)
         locale = user.locale
         filters = state.filters
         lines = [
@@ -202,6 +204,30 @@ class CatalogViews(ViewBase):
                 self._callback_button(
                     self._section_title(locale, other_section),
                     CatalogSectionCallback(section=other_section),
+                ),
+                self._menu_button(locale),
+            )
+        )
+        return Screen(text="\n".join(lines), keyboard=self._keyboard(rows))
+
+    def _my_events_list(self, user: User, page: CatalogPage) -> Screen:
+        locale = user.locale
+        lines = [
+            f"<b>🙋 {self._escape(self._text(locale, 'attendance.title'))}</b>",
+            self._escape(self._text(locale, "attendance.hint")),
+        ]
+        if page.stale:
+            lines.extend(("", f"⚠️ {self._escape(self._text(locale, 'common.stale_data'))}"))
+        if not page.items:
+            lines.extend(("", self._escape(self._text(locale, "attendance.empty"))))
+        else:
+            lines.extend(self._list_items(locale, page))
+        rows = self._list_rows(page)
+        rows.append(
+            (
+                self._callback_button(
+                    f"🗓 {self._text(locale, 'menu.events')}",
+                    NavigationCallback(view=NavigationView.EVENTS),
                 ),
                 self._menu_button(locale),
             )

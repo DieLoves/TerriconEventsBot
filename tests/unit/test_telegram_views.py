@@ -28,6 +28,7 @@ from terricon_events_bot.domain.event_kinds import EventKind
 from terricon_events_bot.infrastructure.assets import AssetResolver
 from terricon_events_bot.infrastructure.models import User
 from terricon_events_bot.localization import LocalizationCatalog
+from terricon_events_bot.telegram.callbacks import AttendanceCallback
 from terricon_events_bot.telegram.views import TelegramViews, safe_http_url, split_html_chunks
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -341,6 +342,46 @@ def test_main_menu_offers_programs_next_to_events(tmp_path: Path) -> None:
     screen = views(tmp_path).main_menu(user(images=False))
 
     assert button_rows(screen)[0] == ["🗓 Мероприятия", "🚀 Программы"]
+    assert "🙋 Мои события" in button_rows(screen)[1]
+
+
+@pytest.mark.parametrize(
+    ("attending", "label", "going"),
+    [(None, None, None), (False, "🙋 Пойду", True), (True, "✅ Вы идёте · отменить", False)],
+)
+def test_card_button_marks_attendance_only_when_it_is_possible(
+    tmp_path: Path, attending: bool | None, label: str | None, going: bool | None
+) -> None:
+    state = CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
+
+    screen = views(tmp_path).event_card(
+        user(), state, event(), page=3, previous=None, following=None, attending=attending
+    )
+
+    buttons = [
+        (button.text, AttendanceCallback.unpack(button.callback_data))
+        for row in screen.keyboard.inline_keyboard
+        for button in row
+        if (button.callback_data or "").startswith("go:")
+    ]
+    expected = (
+        []
+        if label is None or going is None
+        else [(label, AttendanceCallback(event_id=1, going=going, list_page=3))]
+    )
+    assert buttons == expected
+
+
+def test_my_events_explain_reminders_and_an_empty_list(tmp_path: Path) -> None:
+    state = CatalogState(CatalogFilter.default(CatalogSection.UPCOMING, CatalogScope.ATTENDING))
+    empty = CatalogPage(items=(), page=1, pages=1, total=0, stale=False)
+
+    screen = views(tmp_path).catalog_list(user(), state, empty)
+
+    assert screen.text.startswith("<b>🙋 Мои события</b>")
+    assert "за сутки и за час до начала" in screen.text
+    assert "нажмите «Пойду»" in screen.text
+    assert button_rows(screen) == [["🗓 Мероприятия", "🏠 В меню"]]  # noqa: RUF001
 
 
 def test_programs_list_filters_by_kind_and_badges_items(tmp_path: Path) -> None:

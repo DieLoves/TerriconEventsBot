@@ -7,6 +7,7 @@ from aiogram.enums import ChatType
 from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, Message
 
+from terricon_events_bot.application.attendance import AttendanceService
 from terricon_events_bot.application.catalog import CatalogQuery, CatalogStateStore
 from terricon_events_bot.application.subscriptions import SubscriptionService
 from terricon_events_bot.application.users import UserService
@@ -21,6 +22,7 @@ from terricon_events_bot.domain.catalog import (
 from terricon_events_bot.domain.event_kinds import is_program
 from terricon_events_bot.infrastructure.models import User
 from terricon_events_bot.telegram.callbacks import (
+    AttendanceCallback,
     CatalogAllCallback,
     CatalogCategoryCallback,
     CatalogFormatAllCallback,
@@ -56,6 +58,12 @@ from terricon_events_bot.telegram.middleware import UserContextMiddleware
 from terricon_events_bot.telegram.rendering import Screen, ScreenRenderer
 from terricon_events_bot.telegram.views import TelegramViews
 
+_VIEW_SCOPES = {
+    NavigationView.EVENTS: CatalogScope.EVENTS,
+    NavigationView.PROGRAMS: CatalogScope.PROGRAMS,
+    NavigationView.MY_EVENTS: CatalogScope.ATTENDING,
+}
+
 
 class TelegramController:
     def __init__(
@@ -66,6 +74,7 @@ class TelegramController:
         catalog_state: CatalogStateStore,
         renderer: ScreenRenderer,
         views: TelegramViews,
+        attendance: AttendanceService,
         feedback: FeedbackTelegramController | None = None,
     ) -> None:
         self._users = users
@@ -74,6 +83,7 @@ class TelegramController:
         self._catalog_state = catalog_state
         self._renderer = renderer
         self._views = views
+        self._attendance = attendance
         self._feedback = feedback
 
     async def start(self, message: Message, current_user: User) -> None:
@@ -136,11 +146,8 @@ class TelegramController:
         view = callback_data.view
         if view is NavigationView.MENU:
             screen = self._views.main_menu(current_user)
-        elif view in (NavigationView.EVENTS, NavigationView.PROGRAMS):
-            scope = (
-                CatalogScope.PROGRAMS if view is NavigationView.PROGRAMS else CatalogScope.EVENTS
-            )
-            state = await self._catalog_state.switch(current_user.id, scope)
+        elif view in _VIEW_SCOPES:
+            state = await self._catalog_state.switch(current_user.id, _VIEW_SCOPES[view])
             await self._render_catalog(callback, current_user, state)
             return
         elif view is NavigationView.CATEGORIES:
@@ -331,6 +338,44 @@ class TelegramController:
         if not await self._require_onboarding(callback, current_user):
             return
         state = await self._catalog_state.load(current_user.id)
+        await self._show_event(callback, current_user, state, callback_data)
+
+    async def attend(
+        self,
+        callback: CallbackQuery,
+        callback_data: AttendanceCallback,
+        current_user: User,
+    ) -> None:
+        await self._answer(callback)
+        if not await self._require_onboarding(callback, current_user):
+            return
+        await self._attendance.set(
+            current_user.id, callback_data.event_id, going=callback_data.going
+        )
+        state = await self._catalog_state.load(current_user.id)
+        if state.filters.scope is CatalogScope.ATTENDING and not callback_data.going:
+            # The event has just left this list, so there is no card to return to.
+            page = max(callback_data.list_page, 1)
+            await self._render_catalog(callback, current_user, replace(state, page=page))
+            return
+        await self._show_event(
+            callback,
+            current_user,
+            state,
+            EventCallback(
+                event_id=callback_data.event_id,
+                action=EventAction.CARD,
+                list_page=callback_data.list_page,
+            ),
+        )
+
+    async def _show_event(
+        self,
+        callback: CallbackQuery,
+        current_user: User,
+        state: CatalogState,
+        callback_data: EventCallback,
+    ) -> None:
         located = await self._event_page(
             state,
             current_user,
@@ -357,15 +402,7 @@ class TelegramController:
                 content_page=callback_data.content_page,
             )
         else:
-            previous, following = await self._adjacent_events(state, current_user, page, position)
-            screen = self._views.event_card(
-                current_user,
-                state,
-                event,
-                page=callback_data.list_page,
-                previous=previous,
-                following=following,
-            )
+            screen = await self._event_card(state, current_user, event, page, position)
         await self._render_callback(callback, current_user, screen)
 
     async def set_locale(
@@ -469,18 +506,29 @@ class TelegramController:
             return
         page, position = located
         await self._catalog_state.save(current_user.id, state)
-        previous, following = await self._adjacent_events(state, current_user, page, position)
         await self._render_fresh(
             callback,
             current_user,
-            self._views.event_card(
-                current_user,
-                state,
-                event,
-                page=page.page,
-                previous=previous,
-                following=following,
-            ),
+            await self._event_card(state, current_user, event, page, position),
+        )
+
+    async def _event_card(
+        self,
+        state: CatalogState,
+        user: User,
+        event: EventDetails,
+        page: CatalogPage,
+        position: int,
+    ) -> Screen:
+        previous, following = await self._adjacent_events(state, user, page, position)
+        return self._views.event_card(
+            user,
+            state,
+            event,
+            page=page.page,
+            previous=previous,
+            following=following,
+            attending=await self._attendance.status(user.id, event.id),
         )
 
     async def _notification_state(self, user: User, event: EventDetails) -> CatalogState | None:
@@ -495,7 +543,7 @@ class TelegramController:
             CatalogState(CatalogFilter.default(CatalogSection.ARCHIVE, scope)),
         )
         for candidate in candidates:
-            page = await self._catalog.locate(candidate.filters, event.id)
+            page = await self._catalog.locate(candidate.filters, event.id, user_id=user.id)
             if page is not None:
                 return replace(candidate, page=page)
         return None
@@ -517,7 +565,7 @@ class TelegramController:
         user: User,
         state: CatalogState,
     ) -> None:
-        page = await self._catalog.list(state.filters, user.locale, state.page)
+        page = await self._catalog.list(state.filters, user.locale, state.page, user_id=user.id)
         persisted = replace(state, page=page.page)
         await self._catalog_state.save(user.id, persisted)
         await self._render_callback(
@@ -547,7 +595,7 @@ class TelegramController:
     ) -> tuple[CatalogPage, int] | None:
         if requested_page < 1:
             return None
-        page = await self._catalog.list(state.filters, user.locale, requested_page)
+        page = await self._catalog.list(state.filters, user.locale, requested_page, user_id=user.id)
         if page.page != requested_page:
             return None
         ids = [item.id for item in page.items]
@@ -568,7 +616,9 @@ class TelegramController:
         previous = (ids[position - 1], page.page) if position > 0 else None
         following = (ids[position + 1], page.page) if position + 1 < len(ids) else None
         if previous is None or following is None:
-            adjacent = await self._catalog.adjacent_ids(state.filters, ids[position])
+            adjacent = await self._catalog.adjacent_ids(
+                state.filters, ids[position], user_id=user.id
+            )
             if adjacent is not None:
                 previous_id, following_id = adjacent
                 if previous is None and previous_id is not None:
@@ -621,6 +671,7 @@ def build_user_router(
     catalog_state: CatalogStateStore,
     renderer: ScreenRenderer,
     views: TelegramViews,
+    attendance: AttendanceService,
     middleware: UserContextMiddleware | None = None,
     feedback: FeedbackTelegramController | None = None,
 ) -> Router:
@@ -631,6 +682,7 @@ def build_user_router(
         catalog_state,
         renderer,
         views,
+        attendance,
         feedback,
     )
     router = Router(name="user-ui")
@@ -659,6 +711,7 @@ def build_user_router(
     router.callback_query.register(controller.select_all_programs, ProgramKindAllCallback.filter())
     router.callback_query.register(controller.select_page, CatalogPageCallback.filter())
     router.callback_query.register(controller.show_event, EventCallback.filter())
+    router.callback_query.register(controller.attend, AttendanceCallback.filter())
     router.callback_query.register(
         controller.open_notification_event, NotificationEventCallback.filter()
     )
