@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from sqlalchemy import and_, func, literal, or_, select, update
@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
+from terricon_events_bot.application.clock import Clock, SystemClock, as_utc
 from terricon_events_bot.application.delivery import (
     UNEXPECTED_ERROR,
     UNEXPECTED_ERROR_DELAY,
@@ -36,15 +37,6 @@ _TEXT_CHUNK_LIMIT = 4000
 _BODY_LIMIT = 16000
 _FILE_ID_LIMIT = 255
 _LEASE = timedelta(minutes=5)
-
-
-class Clock(Protocol):
-    def now(self) -> datetime: ...
-
-
-class SystemClock:
-    def now(self) -> datetime:
-        return datetime.now(UTC)
 
 
 class BroadcastGateway(Protocol):
@@ -324,10 +316,7 @@ class BroadcastService:
         return normalized
 
     def _now(self) -> datetime:
-        now = self._clock.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("Broadcast clock must return a timezone-aware datetime")
-        return now.astimezone(UTC)
+        return as_utc(self._clock.now(), "Broadcast")
 
     @staticmethod
     async def _delivery_counts(
@@ -794,7 +783,4 @@ class BroadcastWorker:
             broadcast.completed_at = now
 
     def _now(self) -> datetime:
-        now = self._clock.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("Broadcast clock must return a timezone-aware datetime")
-        return now.astimezone(UTC)
+        return as_utc(self._clock.now(), "Broadcast")

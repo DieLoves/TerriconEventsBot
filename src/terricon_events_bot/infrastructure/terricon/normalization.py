@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import re
 import unicodedata
@@ -14,6 +13,7 @@ from terricon_events_bot.domain.events import (
     SourceEvent,
     SourceEventLocalization,
 )
+from terricon_events_bot.domain.links import normalize_http_url
 from terricon_events_bot.infrastructure.terricon.dto import TerriconEventDTO
 
 _FORMAT_MAP = {
@@ -42,10 +42,6 @@ _THEME_PAGE = re.compile(r"^/(?:ru|kz)/(?:it|business|marketing)/?$")
 _SITE_LOCALE_PREFIX = re.compile(r"^/kz(?=/|$)")
 _SITE_FORM_ANCHOR = "form"
 _EVENT_TYPE_LIMIT = 64
-_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-_MAX_URL_LENGTH = 2048
-# RFC 3986 fragment characters; anything else is dropped rather than passed on.
-_URL_FRAGMENT = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@/?%-]*")
 
 
 class NormalizationError(ValueError):
@@ -74,59 +70,6 @@ def _clean_multiline_optional(value: str) -> str | None:
     if cleaned in _STUBS:
         return None
     return cleaned or None
-
-
-def normalize_http_url(value: str, *, keep_fragment: bool = False) -> str | None:
-    candidate = value.strip()
-    if (
-        not candidate
-        or len(candidate) > _MAX_URL_LENGTH
-        or any(
-            character.isspace() or ord(character) < 32 or ord(character) == 127
-            for character in candidate
-        )
-        or "\\" in candidate
-    ):
-        return None
-    try:
-        parsed = urlsplit(candidate)
-        port = parsed.port
-    except (UnicodeError, ValueError):
-        return None
-    if (
-        parsed.scheme.lower() not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or port == 0
-    ):
-        return None
-    try:
-        hostname = parsed.hostname.encode("idna").decode("ascii").lower().rstrip(".")
-    except UnicodeError:
-        return None
-    if not hostname or len(hostname) > 253 or "%" in hostname:
-        return None
-    try:
-        address = ipaddress.ip_address(hostname)
-    except ValueError:
-        labels = hostname.split(".")
-        if len(labels) < 2 or any(_DNS_LABEL.fullmatch(label) is None for label in labels):
-            return None
-    else:
-        if not address.is_global:
-            return None
-    if ":" in hostname and not hostname.startswith("["):
-        hostname = f"[{hostname}]"
-    netloc = hostname
-    if port is not None:
-        netloc += f":{port}"
-    fragment = (
-        parsed.fragment
-        if keep_fragment and _URL_FRAGMENT.fullmatch(parsed.fragment) is not None
-        else ""
-    )
-    return urlunsplit((parsed.scheme.lower(), netloc, parsed.path or "/", parsed.query, fragment))
 
 
 def site_event_url(page_url: str | None, uid: str) -> str | None:
@@ -164,21 +107,6 @@ def canonical_site_url(url: str | None) -> str | None:
     if (parsed.hostname or "") not in _SITE_HOSTS:
         return url
     return urlunsplit(parsed._replace(path=_SITE_LOCALE_PREFIX.sub("/ru", parsed.path)))
-
-
-def registration_link(registration_url: str | None, details_url: str | None) -> str | None:
-    """Prefer the site registration form over the external short link.
-
-    The form is only offered while the source reports open registration; without an
-    event anchor the bare theme page is less useful than the external link.
-    """
-    external = normalize_http_url(registration_url or "")
-    if external is None:
-        return None
-    site = normalize_http_url(details_url or "", keep_fragment=True)
-    if site is not None and urlsplit(site).fragment:
-        return site
-    return external
 
 
 def _content_hash(localization: dict[str, str | None]) -> str:

@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
+from terricon_events_bot.application.clock import Clock, SystemClock, as_utc
 from terricon_events_bot.domain.enums import (
     BroadcastStatus,
     CategorySlug,
@@ -32,6 +33,10 @@ from terricon_events_bot.domain.event_kinds import (
     is_program,
     source_types,
 )
+from terricon_events_bot.domain.links import (
+    normalize_http_url,
+    registration_link,
+)
 from terricon_events_bot.infrastructure.models import (
     Broadcast,
     BroadcastDelivery,
@@ -44,10 +49,6 @@ from terricon_events_bot.infrastructure.models import (
     SubscriptionCategory,
     SubscriptionSettings,
     User,
-)
-from terricon_events_bot.infrastructure.terricon.normalization import (
-    normalize_http_url,
-    registration_link,
 )
 from terricon_events_bot.localization import LocalizationCatalog
 
@@ -70,15 +71,6 @@ _INSERT_BATCH_SIZE = 1000
 _UNASSEMBLED = {"version": 1, "assembled": False}
 # Deliveries in these states need nothing more from their batch.
 _CLOSED_DELIVERY = (DeliveryStatus.SENT, DeliveryStatus.SKIPPED)
-
-
-class Clock(Protocol):
-    def now(self) -> datetime: ...
-
-
-class SystemClock:
-    def now(self) -> datetime:
-        return datetime.now(UTC)
 
 
 class TelegramGateway(Protocol):
@@ -664,10 +656,7 @@ class OutboxService:
         return created
 
     def _now(self) -> datetime:
-        now = self._clock.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("Outbox clock must return a timezone-aware datetime")
-        return now.astimezone(UTC)
+        return as_utc(self._clock.now(), "Outbox")
 
 
 class DeliveryWorker:
@@ -1255,7 +1244,4 @@ class DeliveryWorker:
                         broadcast.completed_at = now
 
     def _now(self) -> datetime:
-        now = self._clock.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("Delivery clock must return a timezone-aware datetime")
-        return now.astimezone(UTC)
+        return as_utc(self._clock.now(), "Delivery")

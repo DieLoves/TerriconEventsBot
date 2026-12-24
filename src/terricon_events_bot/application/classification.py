@@ -11,6 +11,7 @@ from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from terricon_events_bot.application.clock import as_utc
 from terricon_events_bot.domain.ai import (
     AIAdapterError,
     AIUsageData,
@@ -167,10 +168,7 @@ class ClassificationWorker:
         )
 
     def _normalized_now(self) -> datetime:
-        value = self._clock()
-        if value.tzinfo is None:
-            raise ValueError("ClassificationWorker clock must return a timezone-aware datetime")
-        return value.astimezone(UTC)
+        return as_utc(self._clock(), "ClassificationWorker")
 
     async def _reserve_due_jobs(self, limit: int, now: datetime) -> list[_ReservedJob]:
         async with self._session_factory() as session:

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import ColumnElement, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from terricon_events_bot.application.clock import as_utc
 from terricon_events_bot.domain.enums import (
     ClassificationStatus,
     EventState,
@@ -326,10 +327,7 @@ class SyncService:
         return _EndpointOutcome(SyncSource.LEGACY, locale, theme, payload, None, payload.attempts)
 
     def _normalized_now(self) -> datetime:
-        value = self._clock()
-        if value.tzinfo is None:
-            raise ValueError("SyncService clock must return a timezone-aware datetime")
-        return value.astimezone(UTC)
+        return as_utc(self._clock(), "SyncService")
 
     async def _persist_cycle(
         self,

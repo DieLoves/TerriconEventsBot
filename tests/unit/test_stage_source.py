@@ -15,6 +15,7 @@ from terricon_events_bot.domain.event_kinds import (
     source_types,
 )
 from terricon_events_bot.domain.events import SourceEvent
+from terricon_events_bot.domain.links import registration_link
 from terricon_events_bot.infrastructure.terricon.client import (
     TerriconClient,
     TerriconRequestError,
@@ -22,7 +23,6 @@ from terricon_events_bot.infrastructure.terricon.client import (
 from terricon_events_bot.infrastructure.terricon.dto import TerriconEventDTO
 from terricon_events_bot.infrastructure.terricon.normalization import (
     normalize_event,
-    registration_link,
 )
 from terricon_events_bot.infrastructure.terricon.smoke import run_smoke
 

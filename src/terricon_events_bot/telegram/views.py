@@ -35,12 +35,12 @@ from terricon_events_bot.domain.event_kinds import (
     event_kind,
     is_program,
 )
-from terricon_events_bot.infrastructure.assets import AssetResolver
-from terricon_events_bot.infrastructure.models import User
-from terricon_events_bot.infrastructure.terricon.normalization import (
+from terricon_events_bot.domain.links import (
     normalize_http_url,
     registration_link,
 )
+from terricon_events_bot.infrastructure.assets import AssetResolver
+from terricon_events_bot.infrastructure.models import User
 from terricon_events_bot.localization import LocalizationCatalog
 from terricon_events_bot.telegram.callbacks import (
     CatalogAllCallback,

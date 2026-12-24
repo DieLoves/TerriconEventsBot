@@ -9,12 +9,11 @@ import pytest
 from pydantic import ValidationError
 
 from terricon_events_bot.domain.enums import EventFormat, Locale, SourceTheme
+from terricon_events_bot.domain.links import normalize_http_url, registration_link
 from terricon_events_bot.infrastructure.terricon.dto import TerriconEventDTO
 from terricon_events_bot.infrastructure.terricon.normalization import (
     NormalizationError,
     normalize_event,
-    normalize_http_url,
-    registration_link,
 )
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "terricon"
