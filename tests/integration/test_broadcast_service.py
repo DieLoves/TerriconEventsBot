@@ -505,6 +505,34 @@ async def test_broadcast_language_is_chosen_at_the_first_claim_not_at_confirmati
 
 
 @pytest.mark.asyncio
+async def test_stale_processing_delivery_keeps_the_language_of_the_first_claim(
+    broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = broadcast_database
+    user_id = await add_user(session_factory, 7_200_011, Locale.RU)
+    clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
+    service = BroadcastService(session_factory, clock=cast(Clock, clock))
+    draft = await service.create_draft(9_000_026, BroadcastAudience.BOTH, chat_id=ADMIN_CHAT)
+    await service.set_body(draft.broadcast_id, Locale.RU, "RU body")
+    await service.set_body(draft.broadcast_id, Locale.KZ, "KZ body")
+    await service.confirm(draft.broadcast_id)
+    # The process stops right after the claim.
+    stopped = BroadcastWorker(
+        session_factory, cast(BroadcastGateway, FakeGateway()), clock=cast(Clock, clock)
+    )
+    assert len(await stopped._claim(1)) == 1
+    await switch_language(session_factory, user_id, Locale.KZ)
+    clock.current += timedelta(minutes=6)
+    gateway = FakeGateway()
+
+    await BroadcastWorker(
+        session_factory, cast(BroadcastGateway, gateway), clock=cast(Clock, clock)
+    ).run_batch()
+
+    assert gateway.calls == [("text", 7_200_011, "RU body")]
+
+
+@pytest.mark.asyncio
 async def test_delivery_started_before_the_upgrade_takes_the_current_language_once(
     broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
 ) -> None:

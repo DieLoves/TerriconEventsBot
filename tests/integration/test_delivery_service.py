@@ -480,6 +480,29 @@ async def test_program_changes_do_not_wait_for_classification(
 
 
 @pytest.mark.asyncio
+async def test_program_announcement_does_not_wait_for_classification(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4100132, SubscriptionMode.NONE)
+    await SubscriptionService(session_factory).toggle_programs(user_id)
+    now = datetime(2030, 1, 1, 7, tzinfo=UTC)
+    event_id = await add_event(
+        session_factory,
+        5100132,
+        "Accelerator",
+        datetime(2030, 1, 5, tzinfo=UTC),
+        event_type="accelerator",
+    )
+    await add_change(session_factory, event_id, 1, NotificationType.NEW_EVENT, created_at=now)
+    await add_unfinished_classification(session_factory, event_id)
+
+    result = await outbox_service(session_factory, FrozenClock(now)).materialize()
+
+    assert result.changes == result.deliveries == result.outboxes == 1
+
+
+@pytest.mark.asyncio
 async def test_new_event_keeps_waiting_for_classification_after_30_minutes(
     delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
 ) -> None:

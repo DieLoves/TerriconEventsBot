@@ -24,7 +24,7 @@ from terricon_events_bot.application.classification import (
     AIPricing,
     ClassificationWorker,
 )
-from terricon_events_bot.application.sync import SyncService
+from terricon_events_bot.application.sync import SyncResult, SyncService
 from terricon_events_bot.domain.ai import (
     AIAdapterError,
     AIUsageData,
@@ -352,6 +352,71 @@ async def test_manual_reclassify_while_the_classification_is_being_saved(
     _, classification = await stored_classification(factory)
     assert classification.status is ClassificationStatus.PENDING
     assert classification.result_metadata["manual_reclassify"] is True
+
+
+async def test_classification_waits_for_a_sync_that_requeues_the_event(
+    engines: tuple[AsyncEngine, AsyncEngine],
+) -> None:
+    sync_engine, worker_engine = engines
+    source = await seed(sync_engine, {Locale.RU: "old", Locale.KZ: "old kz"})
+    source.titles = {Locale.RU: "new", Locale.KZ: "new kz"}
+    # The sync has read the texts and holds the event_classifications row here.
+    sync_pause = PausedStatement(sync_engine, "UPDATE event_classifications")
+    waited = False
+
+    class SyncDuringTheCall(FakeAI):
+        """The sync reaches its pause between the claim and the saving of the result."""
+
+        async def classify_event(self, value: ClassificationInput) -> ClassificationResult:
+            nonlocal sync_task
+            sync_task = group.create_task(
+                sync_service(sync_engine, source).run(SyncTrigger.SCHEDULED)
+            )
+            await sync_pause.reached.wait()
+            return await super().classify_event(value)
+
+    sync_task: asyncio.Task[SyncResult] | None = None
+    observer = create_async_engine(worker_engine.url)
+    try:
+        async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+            worker_task = group.create_task(
+                classification_worker(worker_engine, SyncDuringTheCall()).run_batch(limit=1)
+            )
+            while not worker_task.done() and not waited:
+                waited = await has_lock_wait(observer)
+                await asyncio.sleep(0.01)
+            sync_pause.resume.set()
+    finally:
+        await observer.dispose()
+
+    assert waited
+    assert sync_task is not None and sync_task.result().updated_events == 1
+    batch = worker_task.result()
+    assert batch.claimed == batch.stale == 1
+    event, classification = await stored_classification(create_session_factory(sync_engine))
+    assert classification.semantic_hash == event.semantic_hash
+    assert classification.status is ClassificationStatus.PENDING
+
+
+async def test_reclassify_does_not_block_rows_that_reference_the_event(
+    engines: tuple[AsyncEngine, AsyncEngine],
+) -> None:
+    admin_engine, other_engine = engines
+    await seed(admin_engine, {Locale.RU: "title", Locale.KZ: "title kz"})
+    factory = create_session_factory(admin_engine)
+    event, _ = await stored_classification(factory)
+    # The command holds the event here and has not reached event_classifications yet.
+    pause = PausedStatement(admin_engine, "FROM event_classifications")
+
+    async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+        command = group.create_task(AdminService(factory).reclassify(event.id))
+        await pause.reached.wait()
+        # Fails with lock_timeout if the foreign key check has to wait for the command.
+        async with create_session_factory(other_engine)() as session, session.begin():
+            session.add(EventCategory(event_id=event.id, category=CategorySlug.OTHER))
+        pause.resume.set()
+
+    assert command.exception() is None
 
 
 async def test_event_deletion_while_the_classification_is_being_saved(
