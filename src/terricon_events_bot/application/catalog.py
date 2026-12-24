@@ -340,10 +340,7 @@ class CatalogQuery:
     def _matches(query: str) -> ColumnElement[bool]:
         # Any text is a valid query for this function. Constants, not parameters, in the
         # expression of the index: a prepared statement would not match it otherwise.
-        words = func.websearch_to_tsquery(
-            literal_column("'russian'"),
-            query.translate(str.maketrans("Ёё", "Ее")),  # noqa: RUF001
-        )
+        words = func.websearch_to_tsquery(literal_column("'russian'"), query)
         return Event.id.in_(
             select(EventLocalization.event_id).where(
                 literal_column(EVENT_TEXT_VECTOR).bool_op("@@")(words)

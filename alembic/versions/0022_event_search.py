@@ -19,8 +19,8 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 _VECTOR = (
-    "to_tsvector('russian', translate((((title || ' ') || coalesce(description, '')) "
-    "|| ' ') || coalesce(speaker, ''), 'Ёё', 'Ее'))"  # noqa: RUF001
+    "to_tsvector('russian', (((title || ' ') || coalesce(description, '')) "
+    "|| ' ') || coalesce(speaker, ''))"
 )
 
 

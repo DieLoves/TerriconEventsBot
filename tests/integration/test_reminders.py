@@ -216,6 +216,20 @@ async def test_moved_event_is_reminded_of_by_its_new_date_only(
     assert len(await bot.run(AFTERNOON + timedelta(days=2) - HOUR_BEFORE)) == 1
 
 
+async def test_small_move_during_quiet_hours_leaves_one_reminder(
+    delivery_database: Database,
+) -> None:
+    bot = Bot(delivery_database, EARLY - timedelta(days=3))
+    event_id = await bot.marked_event(await bot.user(), EARLY)
+    assert await bot.run(EARLY - DAY_BEFORE) == []
+
+    await bot.change(Event, event_id, starts_at=EARLY + timedelta(minutes=15))
+
+    (message,) = await bot.run(QUIET_END)
+    assert message.startswith("⏰ Напоминание: завтра, 08:45")
+    assert await bot.statuses() == [DeliveryStatus.SKIPPED, DeliveryStatus.SENT]
+
+
 async def test_cancelled_event_and_unreachable_user_get_no_reminder(
     delivery_database: Database,
 ) -> None:
@@ -252,7 +266,8 @@ async def test_concurrent_runs_and_a_restart_do_not_repeat_a_reminder(
     delivery_database: Database,
 ) -> None:
     bot = Bot(delivery_database, AFTERNOON - timedelta(days=3))
-    await bot.marked_event(await bot.user(), AFTERNOON)
+    user_id = await bot.user()
+    event_id = await bot.marked_event(user_id, AFTERNOON)
     bot.clock.current = AFTERNOON - DAY_BEFORE
 
     queued = await asyncio.gather(*(bot.reminders.enqueue_due() for _ in range(4)))
@@ -268,6 +283,8 @@ async def test_concurrent_runs_and_a_restart_do_not_repeat_a_reminder(
                 )
             )
 
+    # Whatever has changed since, the message was sent.
+    await bot.attendance.set(user_id, event_id, going=False)
     assert await bot.run(AFTERNOON - DAY_BEFORE + timedelta(minutes=6)) == []
     assert await bot.statuses() == [DeliveryStatus.SENT]
 

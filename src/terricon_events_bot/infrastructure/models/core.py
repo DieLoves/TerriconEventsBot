@@ -161,8 +161,8 @@ class Event(Base):
 # forms and leaves Kazakh words nearly as they are. The parentheses are those PostgreSQL
 # prints, or Alembic would see a difference.
 EVENT_TEXT_VECTOR = (
-    "to_tsvector('russian', translate((((title || ' ') || coalesce(description, '')) "
-    "|| ' ') || coalesce(speaker, ''), 'Ёё', 'Ее'))"  # noqa: RUF001
+    "to_tsvector('russian', (((title || ' ') || coalesce(description, '')) "
+    "|| ' ') || coalesce(speaker, ''))"
 )
 
 
