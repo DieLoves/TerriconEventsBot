@@ -6,6 +6,7 @@ from terricon_events_bot.infrastructure.models.broadcast import (
     BroadcastLocalization,
 )
 from terricon_events_bot.infrastructure.models.core import (
+    EVENT_TEXT_VECTOR,
     BetaAllowlistEntry,
     Event,
     EventCategory,
@@ -40,6 +41,7 @@ from terricon_events_bot.infrastructure.models.sync import (
 )
 
 __all__ = [
+    "EVENT_TEXT_VECTOR",
     "AIQuotaReservation",
     "AIQuotaState",
     "AIUsage",

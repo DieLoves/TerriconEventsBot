@@ -63,6 +63,12 @@ async def test_foundation_wires_and_closes_terricon_import_services() -> None:
         assert foundation.screen_renderer is not None
         assert foundation.telegram_views is not None
         assert foundation.telegram_router.name == "application"
+        # A search query must not be taken for the reply an admin has started before it.
+        assert [router.name for router in foundation.telegram_router.sub_routers] == [
+            "search",
+            "admin-ui",
+            "user-ui",
+        ]
         assert not foundation.http_client.is_closed
         assert not foundation.groq_client.is_closed()
     finally:

@@ -28,6 +28,7 @@ from terricon_events_bot.application.operations import (
     LockedSyncRunner,
     SyncRunner,
 )
+from terricon_events_bot.application.search import SearchInput
 from terricon_events_bot.application.subscriptions import SubscriptionService
 from terricon_events_bot.application.sync import SyncService
 from terricon_events_bot.application.users import UserService
@@ -50,6 +51,7 @@ from terricon_events_bot.telegram.feedback import (
 from terricon_events_bot.telegram.middleware import UserContextMiddleware
 from terricon_events_bot.telegram.rendering import ScreenRenderer
 from terricon_events_bot.telegram.router import build_user_router
+from terricon_events_bot.telegram.search import SearchTelegramController, build_search_router
 from terricon_events_bot.telegram.views import TelegramViews
 
 
@@ -224,11 +226,22 @@ def build_foundation(settings: Settings, project_root: Path) -> Foundation:
             admin_chat_id=settings.resolved_admin_chat_id,
         ),
     )
+    search_router = build_search_router(
+        SearchTelegramController(
+            SearchInput(session_factory),
+            catalog_query,
+            catalog_state,
+            screen_renderer,
+            telegram_views,
+            feedback_controller,
+        )
+    )
     # Registered once on the parent: sibling routers would otherwise each resolve
     # (and upsert) the user for every update that falls through the admin router.
     telegram_router = Router(name="application")
     telegram_router.message.outer_middleware(middleware)
     telegram_router.callback_query.outer_middleware(middleware)
+    telegram_router.include_router(search_router)
     telegram_router.include_router(admin_router)
     telegram_router.include_router(user_router)
     return Foundation(

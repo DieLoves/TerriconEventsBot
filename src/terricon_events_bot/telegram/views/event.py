@@ -3,8 +3,6 @@ from __future__ import annotations
 from aiogram.types import InlineKeyboardButton
 
 from terricon_events_bot.domain.catalog import (
-    CatalogSection,
-    CatalogState,
     EventDetails,
     EventLanguage,
 )
@@ -34,7 +32,6 @@ class EventViews(ViewBase):
     def event_card(
         self,
         user: User,
-        state: CatalogState,
         event: EventDetails,
         *,
         page: int,
@@ -100,7 +97,7 @@ class EventViews(ViewBase):
                 ),
             )
         ]
-        external = self._external_button(locale, state.filters.section, event, program=program)
+        external = self._external_button(locale, event, program=program)
         if external is not None:
             rows.append((external,))
         if attending is not None:
@@ -206,12 +203,11 @@ class EventViews(ViewBase):
     def _external_button(
         self,
         locale: Locale,
-        section: CatalogSection,
         event: EventDetails,
         *,
         program: bool = False,
     ) -> InlineKeyboardButton | None:
-        if section is CatalogSection.UPCOMING:
+        if not event.is_past:
             url = registration_link(event.registration_url, event.details_url)
             key, icon = ("programs.apply" if program else "events.registration"), "📝"
             if url is None:

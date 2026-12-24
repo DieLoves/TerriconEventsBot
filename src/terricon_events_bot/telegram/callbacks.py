@@ -24,6 +24,7 @@ class NavigationView(StrEnum):
     EVENTS = "e"
     PROGRAMS = "g"
     MY_EVENTS = "y"
+    SEARCH = "q"
     CATEGORIES = "c"
     FILTERS = "f"
     SETTINGS = "s"

@@ -14,6 +14,7 @@ from terricon_events_bot.application.users import UserService
 from terricon_events_bot.domain.catalog import (
     CatalogFilter,
     CatalogPage,
+    CatalogPeriod,
     CatalogScope,
     CatalogSection,
     CatalogState,
@@ -224,11 +225,7 @@ class TelegramController:
     ) -> None:
         state = await self._catalog_state.load(current_user.id)
         reset = state.with_filters(
-            replace(
-                CatalogFilter.default(state.filters.section, state.filters.scope),
-                category=state.filters.category,
-                program_kind=state.filters.program_kind,
-            )
+            replace(state.filters, period=CatalogPeriod.ALL, event_format=None, language=None)
         )
         if callback_data.view is NavigationView.FILTERS:
             await self._save_and_show_filters(callback, current_user, reset)
@@ -523,7 +520,6 @@ class TelegramController:
         previous, following = await self._adjacent_events(state, user, page, position)
         return self._views.event_card(
             user,
-            state,
             event,
             page=page.page,
             previous=previous,

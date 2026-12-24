@@ -157,9 +157,21 @@ class Event(Base):
     )
 
 
+# What the search looks through. The Russian configuration knows Russian and English word
+# forms and leaves Kazakh words nearly as they are. The parentheses are those PostgreSQL
+# prints, or Alembic would see a difference.
+EVENT_TEXT_VECTOR = (
+    "to_tsvector('russian', translate((((title || ' ') || coalesce(description, '')) "
+    "|| ' ') || coalesce(speaker, ''), 'Ёё', 'Ее'))"  # noqa: RUF001
+)
+
+
 class EventLocalization(Base):
     __tablename__ = "event_localizations"
-    __table_args__ = (Index("ix_event_localizations_locale", "locale"),)
+    __table_args__ = (
+        Index("ix_event_localizations_locale", "locale"),
+        Index("ix_event_localizations_search", text(EVENT_TEXT_VECTOR), postgresql_using="gin"),
+    )
 
     event_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("events.id", ondelete="CASCADE"), primary_key=True

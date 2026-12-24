@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import and_, case, exists, func, literal_column, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -27,6 +27,7 @@ from terricon_events_bot.domain.catalog import (
 from terricon_events_bot.domain.enums import CategorySlug, EventState, Locale
 from terricon_events_bot.domain.event_kinds import PROGRAM_KINDS, source_types
 from terricon_events_bot.infrastructure.models import (
+    EVENT_TEXT_VECTOR,
     Event,
     EventAttendance,
     EventCategory,
@@ -75,7 +76,7 @@ class CatalogQuery:
             )
             pages = max(1, (total + self._page_size - 1) // self._page_size)
             selected_page = min(page, pages)
-            order = self._order(filters)
+            order = self._order(filters, current)
             rows = (
                 await session.execute(
                     select(Event, preferred, fallback)
@@ -128,9 +129,12 @@ class CatalogQuery:
             stale=stale,
         )
 
-    async def get(self, event_id: int, locale: Locale) -> EventDetails | None:
+    async def get(
+        self, event_id: int, locale: Locale, *, now: datetime | None = None
+    ) -> EventDetails | None:
         if event_id <= 0:
             return None
+        current = self._normalize_now(now or datetime.now(UTC))
         preferred = aliased(EventLocalization, name="preferred_localization")
         fallback = aliased(EventLocalization, name="fallback_localization")
         fallback_locale = Locale.KZ if locale is Locale.RU else Locale.RU
@@ -176,6 +180,7 @@ class CatalogQuery:
             locale=localization.locale,
             translation_source=localization.translation_source,
             event_type=event.event_type,
+            is_past=event.starts_at < self._today_start(current),
         )
 
     async def adjacent_ids(
@@ -189,7 +194,7 @@ class CatalogQuery:
         if event_id <= 0:
             return None
         current = self._normalize_now(now or datetime.now(UTC))
-        order = self._order(filters)
+        order = self._order(filters, current)
         ordered = (
             select(
                 Event.id.label("event_id"),
@@ -230,7 +235,7 @@ class CatalogQuery:
         ordered = (
             select(
                 Event.id.label("event_id"),
-                func.row_number().over(order_by=self._order(filters)).label("position"),
+                func.row_number().over(order_by=self._order(filters, current)).label("position"),
             )
             .where(*self._conditions(filters, current, user_id))
             .subquery()
@@ -243,8 +248,15 @@ class CatalogQuery:
             return None
         return (int(position) - 1) // self._page_size + 1
 
-    @staticmethod
-    def _order(filters: CatalogFilter) -> tuple[ColumnElement[Any], ...]:
+    def _order(self, filters: CatalogFilter, now: datetime) -> tuple[ColumnElement[Any], ...]:
+        if filters.scope is CatalogScope.SEARCH:
+            upcoming = Event.starts_at >= self._today_start(now)
+            return (
+                case((upcoming, 0), else_=1),
+                case((upcoming, Event.starts_at)).asc(),
+                Event.starts_at.desc(),
+                Event.id.asc(),
+            )
         if filters.section is CatalogSection.UPCOMING:
             return (Event.starts_at.asc(), Event.id.asc())
         return (Event.starts_at.desc(), Event.id.desc())
@@ -254,15 +266,25 @@ class CatalogQuery:
     ) -> tuple[ColumnElement[bool], ...]:
         today = now.astimezone(self._timezone).date()
         today_start = self._day_start(today)
+        upcoming = and_(
+            Event.starts_at >= today_start,
+            Event.is_available.is_(True),
+            Event.state == EventState.ACTIVE,
+        )
+        archived = and_(
+            Event.starts_at < today_start,
+            # Hidden before its start means cancelled: it never became a past event.
+            or_(
+                Event.state != EventState.HIDDEN,
+                Event.hidden_at.is_(None),
+                Event.hidden_at >= Event.starts_at,
+            ),
+        )
+        if filters.scope is CatalogScope.SEARCH:
+            return (or_(upcoming, archived), self._matches(filters.query or ""))
         conditions: list[ColumnElement[bool]] = []
         if filters.section is CatalogSection.UPCOMING:
-            conditions.extend(
-                (
-                    Event.starts_at >= today_start,
-                    Event.is_available.is_(True),
-                    Event.state == EventState.ACTIVE,
-                )
-            )
+            conditions.append(upcoming)
             if filters.period is CatalogPeriod.TODAY:
                 conditions.append(Event.starts_at < self._day_start(today + timedelta(days=1)))
             elif filters.period is CatalogPeriod.DAYS_7:
@@ -270,15 +292,7 @@ class CatalogQuery:
             elif filters.period is CatalogPeriod.DAYS_30:
                 conditions.append(Event.starts_at < self._day_start(today + timedelta(days=30)))
         else:
-            conditions.append(Event.starts_at < today_start)
-            # Hidden before its start means cancelled: it never became a past event.
-            conditions.append(
-                or_(
-                    Event.state != EventState.HIDDEN,
-                    Event.hidden_at.is_(None),
-                    Event.hidden_at >= Event.starts_at,
-                )
-            )
+            conditions.append(archived)
             if filters.period is CatalogPeriod.DAYS_30:
                 conditions.append(Event.starts_at >= self._day_start(today - timedelta(days=30)))
             elif filters.period is CatalogPeriod.MONTHS_3:
@@ -322,6 +336,20 @@ class CatalogQuery:
             conditions.append(Event.event_languages.contains([filters.language.value]))
         return tuple(conditions)
 
+    @staticmethod
+    def _matches(query: str) -> ColumnElement[bool]:
+        # Any text is a valid query for this function. Constants, not parameters, in the
+        # expression of the index: a prepared statement would not match it otherwise.
+        words = func.websearch_to_tsquery(
+            literal_column("'russian'"),
+            query.translate(str.maketrans("Ёё", "Ее")),  # noqa: RUF001
+        )
+        return Event.id.in_(
+            select(EventLocalization.event_id).where(
+                literal_column(EVENT_TEXT_VECTOR).bool_op("@@")(words)
+            )
+        )
+
     async def _categories(
         self, session: AsyncSession, event_ids: Sequence[int]
     ) -> dict[int, tuple[CategorySlug, ...]]:
@@ -337,6 +365,9 @@ class CatalogQuery:
             for event_id, category in rows:
                 grouped[event_id].append(category)
         return {event_id: tuple(grouped[event_id]) for event_id in event_ids}
+
+    def _today_start(self, now: datetime) -> datetime:
+        return self._day_start(now.astimezone(self._timezone).date())
 
     def _day_start(self, value: date) -> datetime:
         return datetime.combine(value, time.min, self._timezone).astimezone(UTC)
