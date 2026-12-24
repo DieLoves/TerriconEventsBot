@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -8,11 +9,13 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
+from aiogram.exceptions import ClientDecodeError
 from sqlalchemy.exc import SQLAlchemyError
 
 from terricon_events_bot.composition import Foundation
 from terricon_events_bot.config import Settings
 from terricon_events_bot.domain.enums import SyncTrigger
+from terricon_events_bot.infrastructure.logging import JsonFormatter
 from terricon_events_bot.runtime import RuntimeJobs, _load_runtime_settings, build_scheduler
 
 
@@ -66,6 +69,42 @@ async def test_runtime_job_routes_database_failures_to_direct_alert() -> None:
     await jobs.sync()
 
     runtime_alerts.failed.assert_awaited_once_with("postgresql/sync", "SQLAlchemyError")
+
+
+@pytest.mark.asyncio
+async def test_failed_job_does_not_log_the_message_from_an_undecodable_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "private broadcast text"
+
+    async def send(*_: object) -> None:
+        try:
+            raise ValueError(f"unexpected field in {secret}")
+        except ValueError as error:
+            raise ClientDecodeError(
+                "Failed to deserialize object", error, {"result": {"text": secret}}
+            ) from error
+
+    foundation = Mock()
+    foundation.job_coordinator.run = AsyncMock(side_effect=send)
+    runtime_alerts = Mock()
+    runtime_alerts.failed = AsyncMock(return_value=False)
+    jobs = RuntimeJobs(
+        cast(Foundation, foundation),
+        cast(Any, Mock()),
+        cast(Any, Mock()),
+        cast(Any, runtime_alerts),
+    )
+
+    await jobs.broadcasts()
+
+    (record,) = [item for item in caplog.records if item.getMessage() == "Scheduled job failed"]
+    logged = json.loads(JsonFormatter().format(record))
+    assert secret not in json.dumps(logged, ensure_ascii=False)
+    assert logged["error_code"] == "ClientDecodeError"
+    assert logged["cause_types"] == ["ValueError"]
+    assert "in send" in logged["traceback"]
+    runtime_alerts.failed.assert_awaited_once_with("broadcasts", "ClientDecodeError")
 
 
 @pytest.mark.asyncio

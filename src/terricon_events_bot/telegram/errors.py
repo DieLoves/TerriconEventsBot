@@ -76,16 +76,12 @@ def register_error_handling(dispatcher: Dispatcher, localizations: LocalizationC
             "message is not modified" in error.message.lower()
         ):
             return
-        # No exception text and no exc_info: Telegram and SQLAlchemy errors quote
-        # message texts and parameters. Frames hold only file names and source lines.
         _LOGGER.error(
             "Update handling failed",
             extra={
                 "error_type": type(error).__name__,
                 "update_kind": _update_kind(event.update),
-                "traceback": "".join(traceback.format_tb(error.__traceback__)),
-                "cause_types": [type(cause).__name__ for cause in _causes(error)],
-                "sqlstate": _sqlstate(error),
+                **failure_details(error),
             },
         )
         if isinstance(error, TelegramForbiddenError):
@@ -122,6 +118,19 @@ async def _reply(update: Update, text: str) -> None:
         with suppress(TelegramAPIError):
             await callback.answer()
         await callback.message.answer(text)
+
+
+def failure_details(error: BaseException) -> dict[str, object]:
+    """Describe an exception for the log without its text.
+
+    No ``exc_info`` either: Telegram and SQLAlchemy errors quote message texts and
+    parameters. Frames hold only file names and source lines.
+    """
+    return {
+        "traceback": "".join(traceback.format_tb(error.__traceback__)),
+        "cause_types": [type(cause).__name__ for cause in _causes(error)],
+        "sqlstate": _sqlstate(error),
+    }
 
 
 def _causes(error: BaseException) -> list[BaseException]:

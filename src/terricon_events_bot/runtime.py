@@ -32,7 +32,7 @@ from terricon_events_bot.infrastructure.database import create_engine, create_se
 from terricon_events_bot.infrastructure.logging import configure_logging
 from terricon_events_bot.telegram.alerts import AiogramAdminAlertGateway
 from terricon_events_bot.telegram.commands import publish_user_commands
-from terricon_events_bot.telegram.errors import register_error_handling
+from terricon_events_bot.telegram.errors import failure_details, register_error_handling
 
 _LOGGER = logging.getLogger(__name__)
 _HEARTBEAT_INTERVAL_SECONDS = 30
@@ -147,9 +147,13 @@ class RuntimeJobs:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            _LOGGER.exception(
+            _LOGGER.error(
                 "Scheduled job failed",
-                extra={"error_code": type(error).__name__, "job": name},
+                extra={
+                    "error_code": type(error).__name__,
+                    "job": name,
+                    **failure_details(error),
+                },
             )
             component = f"postgresql/{name}" if isinstance(error, SQLAlchemyError) else name
             try:
