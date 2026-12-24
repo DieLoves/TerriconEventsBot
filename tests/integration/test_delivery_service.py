@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from terricon_events_bot.application.attendance import AttendanceService
 from terricon_events_bot.application.clock import Clock
 from terricon_events_bot.application.notifications import (
     DeliveryWorker,
@@ -2876,3 +2877,118 @@ async def test_digest_never_mixes_two_revisions_of_an_event(
     (message,) = await send_without_new_changes(session_factory, clock)
 
     assert message.endswith("• Old\n📅 05.01.2030 05:00")
+
+
+async def mark_attendance(
+    session_factory: async_sessionmaker[AsyncSession], clock: FrozenClock, *marks: tuple[int, int]
+) -> None:
+    service = AttendanceService(session_factory, clock=cast(Clock, clock))
+    for user_id, event_id in marks:
+        await service.set(user_id, event_id, going=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("program", [False, True])
+async def test_attendee_is_told_about_changes_once_and_regardless_of_subscriptions(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]], program: bool
+) -> None:
+    _, session_factory = delivery_database
+    stranger = await add_user(session_factory, 4600001, SubscriptionMode.NONE)
+    subscriber = await add_user(session_factory, 4600002, SubscriptionMode.ALL)
+    revoked = await add_user(session_factory, 4600003, SubscriptionMode.NONE)
+    await add_user(session_factory, 4600004, SubscriptionMode.NONE)
+    clock = FrozenClock(DAY)
+    event_id = await add_event(session_factory, 5600001, "Meetup", DAY + timedelta(days=3))
+    await mark_attendance(
+        session_factory, clock, (stranger, event_id), (subscriber, event_id), (revoked, event_id)
+    )
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(User).where(User.id == revoked).values(access_granted=False)
+            )
+            if program:
+                # The source has renamed the type since: subscribers changed, attendees did not.
+                await session.execute(
+                    update(Event).where(Event.id == event_id).values(event_type="accelerator")
+                )
+    await add_change(
+        session_factory, event_id, 2, NotificationType.IMPORTANT_CHANGE, change_data=ADDRESS
+    )
+    gateway = FakeGateway()
+
+    await outbox_service(session_factory, clock).materialize()
+    await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    assert sorted(telegram_id for telegram_id, _ in gateway.calls) == [4600001, 4600002]
+    assert all(message.endswith(ADDRESS_LINE) for _, message in gateway.calls)
+
+
+@pytest.mark.asyncio
+async def test_attendee_without_a_subscription_gets_the_cancellation_but_no_announcement(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4600011, SubscriptionMode.NONE)
+    clock = FrozenClock(DAY)
+    event_id = await add_event(session_factory, 5600011, "Meetup", DAY + timedelta(days=3))
+    await mark_attendance(session_factory, clock, (user_id, event_id))
+    service = outbox_service(session_factory, clock)
+    gateway = FakeGateway()
+    worker = delivery_worker(session_factory, gateway, clock)
+
+    await add_change(
+        session_factory, event_id, 1, NotificationType.NEW_EVENT, change_data={"new": True}
+    )
+    await service.materialize()
+    await worker.run_batch()
+    assert gateway.calls == []
+
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(Event)
+                .where(Event.id == event_id)
+                .values(is_available=False, state=EventState.HIDDEN)
+            )
+    await add_change(session_factory, event_id, 2, NotificationType.CANCELLATION, change_data=GONE)
+    await service.materialize()
+    await worker.run_batch()
+
+    ((_, message),) = gateway.calls
+    assert "Событие отменено" in message
+
+
+@pytest.mark.asyncio
+async def test_lost_announcement_does_not_hide_the_cancellation_from_an_attendee(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    attendee = await add_user(session_factory, 4600021, SubscriptionMode.ALL)
+    await add_user(session_factory, 4600022, SubscriptionMode.ALL)
+    clock = FrozenClock(DAY)
+    event_id = await add_event(session_factory, 5600021, "Meetup", DAY + timedelta(days=3))
+    service = outbox_service(session_factory, clock)
+    refused = TelegramSendError("bad_request")
+    await add_change(
+        session_factory, event_id, 1, NotificationType.NEW_EVENT, change_data={"new": True}
+    )
+    await service.materialize()
+    await delivery_worker(session_factory, FakeGateway([refused, refused]), clock).run_batch()
+    await mark_attendance(session_factory, clock, (attendee, event_id))
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(Event)
+                .where(Event.id == event_id)
+                .values(is_available=False, state=EventState.HIDDEN)
+            )
+    await add_change(session_factory, event_id, 2, NotificationType.CANCELLATION, change_data=GONE)
+    gateway = FakeGateway()
+
+    await service.materialize()
+    await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    ((telegram_id, message),) = gateway.calls
+    assert telegram_id == 4600021
+    assert "Событие отменено" in message

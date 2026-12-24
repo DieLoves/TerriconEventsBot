@@ -10,6 +10,7 @@ from terricon_events_bot.application.notifications.payload import UNASSEMBLED
 from terricon_events_bot.domain.enums import DeliveryStatus, NotificationType
 from terricon_events_bot.infrastructure.models import (
     DomainChange,
+    EventAttendance,
     NotificationDelivery,
     NotificationOutbox,
 )
@@ -64,7 +65,10 @@ def delivery_is_free() -> ColumnElement[bool]:
 
 
 def event_is_unannounced() -> ColumnElement[bool]:
-    """The announcement never reached the user and nothing else about the event was sent."""
+    """The announcement never reached the user and nothing else about the event was sent.
+
+    A user who is going to the event found it in the bot and knows it anyway.
+    """
     other = aliased(NotificationDelivery)
     same_event = and_(
         other.user_id == NotificationDelivery.user_id,
@@ -76,7 +80,12 @@ def event_is_unannounced() -> ColumnElement[bool]:
         other.status.in_((DeliveryStatus.SKIPPED, DeliveryStatus.FAILED, DeliveryStatus.BLOCKED)),
     )
     sent = select(other.id).where(same_event, other.status == DeliveryStatus.SENT)
+    attendance = select(EventAttendance.event_id).where(
+        EventAttendance.user_id == NotificationDelivery.user_id,
+        EventAttendance.event_id == NotificationDelivery.event_id,
+    )
     return and_(
         lost_announcement.correlate(NotificationDelivery).exists(),
         ~sent.correlate(NotificationDelivery).exists(),
+        ~attendance.correlate(NotificationDelivery).exists(),
     )
