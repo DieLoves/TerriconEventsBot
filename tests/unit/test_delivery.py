@@ -4,7 +4,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from terricon_events_bot.application.delivery import (
+from terricon_events_bot.application.notifications import (
     DigestEntry,
     DigestRenderer,
     EventButton,

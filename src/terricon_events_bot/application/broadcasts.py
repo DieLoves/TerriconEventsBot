@@ -12,10 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
 from terricon_events_bot.application.clock import Clock, SystemClock, as_utc
-from terricon_events_bot.application.delivery import (
+from terricon_events_bot.application.notifications import (
     UNEXPECTED_ERROR,
     UNEXPECTED_ERROR_DELAY,
     TelegramSendError,
+    retry_delay,
 )
 from terricon_events_bot.application.recipients import (
     broadcast_delivery_counts,
@@ -560,9 +561,8 @@ class BroadcastWorker:
                 delivery = await session.get(BroadcastDelivery, delivery_id, with_for_update=True)
                 if delivery is None:
                     return
-                backoff = timedelta(seconds=min(30 * (2 ** min(delivery.attempts - 1, 7)), 3600))
                 delivery.status = DeliveryStatus.RETRY_WAIT
-                delivery.next_attempt_at = now + max(backoff, error.retry_after or timedelta())
+                delivery.next_attempt_at = now + retry_delay(delivery.attempts, error)
                 delivery.locked_at = None
                 delivery.last_error_code = error.code
                 await refresh_broadcast(session, delivery.broadcast_id, now)

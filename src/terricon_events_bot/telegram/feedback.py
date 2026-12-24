@@ -5,7 +5,6 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from terricon_events_bot.application.delivery import TelegramSendError
 from terricon_events_bot.application.feedback import (
     FeedbackBlockedError,
     FeedbackError,
@@ -14,6 +13,7 @@ from terricon_events_bot.application.feedback import (
     FeedbackService,
     FeedbackStateError,
 )
+from terricon_events_bot.application.notifications import TelegramSendError
 from terricon_events_bot.application.users import UserService
 from terricon_events_bot.domain.enums import Locale
 from terricon_events_bot.infrastructure.models import User

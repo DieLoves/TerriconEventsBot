@@ -17,8 +17,8 @@ from terricon_events_bot.application.broadcasts import (
     BroadcastService,
     BroadcastStateError,
 )
-from terricon_events_bot.application.delivery import TelegramSendError
 from terricon_events_bot.application.feedback import FeedbackService, FeedbackTicketView
+from terricon_events_bot.application.notifications import TelegramSendError
 from terricon_events_bot.application.operations import (
     JobAlreadyRunningError,
     SyncRunner,

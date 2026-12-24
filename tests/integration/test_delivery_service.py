@@ -13,8 +13,8 @@ import pytest
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from terricon_events_bot.application.delivery import (
-    Clock,
+from terricon_events_bot.application.clock import Clock
+from terricon_events_bot.application.notifications import (
     DeliveryWorker,
     DigestChunk,
     DigestEntry,
@@ -24,6 +24,7 @@ from terricon_events_bot.application.delivery import (
     QuietHours,
     TelegramSendError,
 )
+from terricon_events_bot.application.notifications.assembly import DigestAssembler
 from terricon_events_bot.application.operations import (
     AdminAlertService,
     OperationsService,
@@ -2799,7 +2800,7 @@ async def test_digest_never_mixes_two_revisions_of_an_event(
     event_id = await add_event(session_factory, 5700081, "Old", datetime(2030, 1, 5, tzinfo=UTC))
     await add_change(session_factory, event_id, 1, NotificationType.NEW_EVENT)
     await outbox_service(session_factory, clock).materialize()
-    read_batch = DeliveryWorker._batch_rows
+    read_batch = DigestAssembler._batch_rows
 
     async def sync_commits_after(session: AsyncSession, outbox_id: int) -> Sequence[Any]:
         rows = await read_batch(session, outbox_id)
@@ -2812,7 +2813,7 @@ async def test_digest_never_mixes_two_revisions_of_an_event(
             await sync.execute(update(EventLocalization).values(title="New"))
         return rows
 
-    monkeypatch.setattr(DeliveryWorker, "_batch_rows", staticmethod(sync_commits_after))
+    monkeypatch.setattr(DigestAssembler, "_batch_rows", staticmethod(sync_commits_after))
 
     (message,) = await send_without_new_changes(session_factory, clock)
 

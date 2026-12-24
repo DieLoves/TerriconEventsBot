@@ -15,7 +15,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 
-from terricon_events_bot.application.delivery import EventButton, TelegramSendError
+from terricon_events_bot.application.notifications import EventButton, TelegramSendError
 from terricon_events_bot.telegram.callbacks import NotificationEventCallback
 
 _MAX_RETRY_AFTER_SECONDS = 24 * 60 * 60

@@ -16,7 +16,7 @@ from terricon_events_bot.application.broadcasts import (
     BroadcastWorker,
     Clock,
 )
-from terricon_events_bot.application.delivery import TelegramSendError
+from terricon_events_bot.application.notifications import TelegramSendError
 from terricon_events_bot.domain.enums import (
     BroadcastAudience,
     BroadcastStatus,
