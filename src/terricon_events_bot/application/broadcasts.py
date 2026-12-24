@@ -366,6 +366,8 @@ class BroadcastWorker:
         self._gateway = gateway
         self._clock = clock or SystemClock()
         self._lease = lease
+        # Reports whose last attempt ended with an unexpected error.
+        self._doubtful_reports: set[int] = set()
 
     async def run_batch(self, *, limit: int = 20) -> BroadcastBatchResult:
         if limit <= 0:
@@ -663,7 +665,22 @@ class BroadcastWorker:
                 f"бот заблокирован: {report.blocked}."
             )
 
-        await self._gateway.send_report(admin_telegram_id, text_value)
+        try:
+            await self._gateway.send_report(admin_telegram_id, text_value)
+        except TelegramSendError:
+            self._doubtful_reports.discard(broadcast_id)
+            raise
+        except Exception:
+            # The admin may have received the report, so like a delivery it gets one more
+            # attempt, not an endless series of copies.
+            if broadcast_id in self._doubtful_reports:
+                await self._close_report(broadcast_id, claimed_at)
+            else:
+                self._doubtful_reports.add(broadcast_id)
+            raise
+        await self._close_report(broadcast_id, claimed_at)
+
+    async def _close_report(self, broadcast_id: int, claimed_at: datetime) -> None:
         sent_at = self._now()
         async with self._session_factory() as session:
             async with session.begin():
@@ -677,6 +694,7 @@ class BroadcastWorker:
                     )
                     .values(report_sent_at=sent_at, report_locked_at=None)
                 )
+        self._doubtful_reports.discard(broadcast_id)
 
     def _now(self) -> datetime:
         return as_utc(self._clock.now(), "Broadcast")

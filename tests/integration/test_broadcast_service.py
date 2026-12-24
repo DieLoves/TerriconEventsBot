@@ -374,6 +374,40 @@ async def test_failed_completed_report_is_retried_after_stale_lease(
     assert len(gateway.reports) == 1
 
 
+class UndecodableReportGateway(FakeGateway):
+    """Telegram shows the report to the admin, but its answer cannot be parsed."""
+
+    async def send_report(self, admin_telegram_id: int, text_value: str) -> int:
+        await super().send_report(admin_telegram_id, text_value)
+        raise ValueError("undecodable response")
+
+
+@pytest.mark.asyncio
+async def test_report_with_an_undecodable_answer_is_sent_twice_at_most(
+    broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = broadcast_database
+    clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
+    service = BroadcastService(session_factory, clock=cast(Clock, clock))
+    draft = await service.create_draft(9_000_022, BroadcastAudience.RU)
+    await service.set_body(draft.broadcast_id, Locale.RU, "No recipients")
+    await service.confirm(draft.broadcast_id)
+    gateway = UndecodableReportGateway()
+    worker = BroadcastWorker(
+        session_factory, cast(BroadcastGateway, gateway), clock=cast(Clock, clock)
+    )
+
+    failures = 0
+    for _ in range(6):
+        try:
+            await worker.run_batch()
+        except ValueError:
+            failures += 1
+        clock.current += timedelta(minutes=6)
+
+    assert len(gateway.reports) == failures == 2
+
+
 @pytest.mark.asyncio
 async def test_single_locale_broadcast_keeps_confirmed_audience_language(
     broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
