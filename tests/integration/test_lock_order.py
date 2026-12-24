@@ -68,10 +68,11 @@ USAGE = AIUsageData(input_tokens=120, output_tokens=8)
 class StageSource:
     def __init__(self) -> None:
         self.titles: dict[Locale, str] = {}
+        self.link: str | None = None
 
     async def fetch_stage(self, locale: Locale) -> EndpointPayload:
         title = self.titles.get(locale)
-        events = () if title is None else (source_event(locale, title),)
+        events = () if title is None else (source_event(locale, title, self.link),)
         return EndpointPayload(
             events=events,
             observed_source_ids=frozenset(item.source_id for item in events),
@@ -111,16 +112,23 @@ class FakeAI:
 
 
 class PausedStatement:
-    """Stops the engine once, right before the first statement with one of the fragments."""
+    """Stops the engine once, right before a statement with one of the fragments.
 
-    def __init__(self, engine: AsyncEngine, *fragments: str) -> None:
+    It is the first such statement after ``skip`` others.
+    """
+
+    def __init__(self, engine: AsyncEngine, *fragments: str, skip: int = 0) -> None:
         self._fragments = fragments
+        self._skip = skip
         self.reached = asyncio.Event()
         self.resume = asyncio.Event()
         sqlalchemy_event.listen(engine.sync_engine, "before_cursor_execute", self._before)
 
     def _before(self, _connection: Any, _cursor: Any, statement: str, *_: Any) -> None:
         if not self.reached.is_set() and any(part in statement for part in self._fragments):
+            if self._skip:
+                self._skip -= 1
+                return
             self.reached.set()
             await_only(self.resume.wait())
 
@@ -152,7 +160,7 @@ async def engines(migrated_database_url: str) -> AsyncIterator[tuple[AsyncEngine
         await second.dispose()
 
 
-def source_event(locale: Locale, title: str) -> SourceEvent:
+def source_event(locale: Locale, title: str, link: str | None) -> SourceEvent:
     return SourceEvent(
         source_id=101,
         source_theme=SourceTheme.IT,
@@ -169,8 +177,8 @@ def source_event(locale: Locale, title: str) -> SourceEvent:
             description=None,
             audience=None,
             speaker=None,
-            details_url=None,
-            content_hash=title.encode().hex().ljust(64, "0")[:64],
+            details_url=link,
+            content_hash=f"{title}{link or ''}".encode().hex().ljust(64, "0")[-64:],
         ),
     )
 
@@ -296,6 +304,32 @@ async def test_sync_brings_the_official_locale_while_its_translation_is_being_sa
     assert translated.title == "official"
     assert translated.translation_source is TranslationSource.OFFICIAL
     assert classification.status is ClassificationStatus.PENDING
+
+
+async def test_translation_saved_right_after_a_sync_takes_the_new_link(
+    engines: tuple[AsyncEngine, AsyncEngine],
+) -> None:
+    sync_engine, worker_engine = engines
+    source = await seed(sync_engine, {Locale.RU: "title"})
+    source.link = "https://terricon.example/new"
+    # The first usage row belongs to the classification, the second to the translation.
+    pause = PausedStatement(worker_engine, "INSERT INTO openai_usage", skip=1)
+
+    _, synced = await overlap(
+        pause,
+        classification_worker(worker_engine, FakeAI()).run_batch(limit=1),
+        sync_service(sync_engine, source).run(SyncTrigger.SCHEDULED),
+        sync_engine,
+    )
+
+    assert synced.status is SyncRunStatus.SUCCEEDED and synced.updated_events == 1
+    factory = create_session_factory(sync_engine)
+    event, _ = await stored_classification(factory)
+    async with factory() as session:
+        translated = await session.get(EventLocalization, (event.id, Locale.KZ))
+    assert translated is not None
+    assert translated.translation_source is TranslationSource.MACHINE
+    assert translated.details_url == "https://terricon.example/new"
 
 
 async def test_manual_reclassify_while_the_classification_is_being_saved(

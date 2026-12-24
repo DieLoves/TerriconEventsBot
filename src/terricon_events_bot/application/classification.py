@@ -520,7 +520,6 @@ class ClassificationWorker:
                     return
             source = rows[0]
             target = Locale.KZ if source.locale is Locale.RU else Locale.RU
-            source_hash = source.content_hash
             value = TranslationInput(
                 source_locale=source.locale,
                 target_locale=target,
@@ -529,7 +528,6 @@ class ClassificationWorker:
                 audience=source.audience,
                 speaker=source.speaker,
             )
-            details_url = source.details_url
         now = self._normalized_now()
         if await self._budget_exhausted(now):
             async with self._session_factory() as session:
@@ -563,12 +561,6 @@ class ClassificationWorker:
         completed_at = self._normalized_now()
         async with self._session_factory() as session:
             async with session.begin():
-                current_source = await session.get(
-                    EventLocalization, (event_id, value.source_locale)
-                )
-                existing_target = await session.get(
-                    EventLocalization, (event_id, value.target_locale)
-                )
                 event_exists = await session.get(Event, event_id) is not None
                 session.add(
                     AIUsage(
@@ -596,18 +588,24 @@ class ClassificationWorker:
                     **classification.result_metadata,
                     "translation_last_error": None,
                 }
+                # Read under the lock of the classification: a sync that is changing them
+                # holds it too. Its unchanged semantic_hash means that the translated text is
+                # still current, so only the link may differ from the one read before.
+                current_source = await session.get(
+                    EventLocalization, (event_id, value.source_locale)
+                )
                 if (
                     current_source is None
                     or current_source.translation_source is not TranslationSource.OFFICIAL
-                    or current_source.content_hash != source_hash
-                    or existing_target is not None
+                    or await session.get(EventLocalization, (event_id, value.target_locale))
+                    is not None
                 ):
                     return
                 translated = result.output
                 localization_data = {
                     "audience": translated.audience,
                     "description": translated.description,
-                    "details_url": details_url,
+                    "details_url": current_source.details_url,
                     "speaker": translated.speaker,
                     "title": translated.title,
                 }
@@ -619,7 +617,7 @@ class ClassificationWorker:
                         description=translated.description,
                         audience=translated.audience,
                         speaker=translated.speaker,
-                        details_url=details_url,
+                        details_url=current_source.details_url,
                         translation_source=TranslationSource.MACHINE,
                         content_hash=canonical_hash(localization_data),
                         translated_at=completed_at,
