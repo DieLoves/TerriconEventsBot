@@ -169,6 +169,7 @@ def admin_mocks(
     feedback.cancel_admin_reply = AsyncMock(return_value=pending_ticket is not None)
     broadcasts = Mock(spec=BroadcastService)
     broadcasts.active_draft = AsyncMock(return_value=draft)
+    broadcasts.pending_draft = AsyncMock(return_value=draft)
     broadcasts.cancel = AsyncMock()
     broadcasts.set_body = AsyncMock()
     gateway = Mock(spec=AiogramFeedbackGateway)
@@ -459,6 +460,29 @@ async def test_broadcast_button_in_admin_chat_asks_for_audience(tmp_path: Path) 
     )
 
     assert "Выберите аудиторию рассылки." in sent_texts(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat_id", [PRIVATE_CHAT_ID, ADMIN_CHAT_ID])
+async def test_broadcast_draft_belongs_to_the_chat_where_it_was_started(
+    tmp_path: Path, chat_id: int
+) -> None:
+    feedback, broadcasts, gateway = admin_mocks(pending_ticket=None, draft=None)
+    broadcasts.create_draft = AsyncMock(return_value=draft_waiting_for_body())
+    fallback, handled = fallback_router()
+    dispatcher, _, _ = build_application(
+        tmp_path, feedback=feedback, broadcasts=broadcasts, gateway=gateway, fallback=fallback
+    )
+
+    await feed_callback(
+        dispatcher, BroadcastAudienceCallback(audience=BroadcastAudience.RU), chat_id=chat_id
+    )
+    await feed_text(dispatcher, "just talking", chat_id=chat_id)
+
+    broadcasts.create_draft.assert_awaited_once_with(100, BroadcastAudience.RU, chat_id=chat_id)
+    broadcasts.pending_draft.assert_awaited_once_with(100, chat_id)
+    broadcasts.set_body.assert_not_awaited()
+    handled.assert_awaited_once_with(chat_id)
 
 
 @pytest.mark.asyncio

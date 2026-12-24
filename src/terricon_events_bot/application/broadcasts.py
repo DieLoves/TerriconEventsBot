@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
 
-from sqlalchemy import and_, func, literal, or_, select, update
+from sqlalchemy import and_, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
@@ -33,10 +33,12 @@ from terricon_events_bot.infrastructure.models import (
     Broadcast,
     BroadcastDelivery,
     BroadcastLocalization,
+    FsmState,
     User,
 )
 
 _LOGGER = logging.getLogger(__name__)
+_DRAFT_SCOPE = "broadcast_draft"
 _TEXT_CHUNK_LIMIT = 4000
 _BODY_LIMIT = 16000
 _FILE_ID_LIMIT = 255
@@ -123,8 +125,9 @@ class BroadcastService:
         self._clock = clock or SystemClock()
 
     async def create_draft(
-        self, admin_telegram_id: int, audience: BroadcastAudience
+        self, admin_telegram_id: int, audience: BroadcastAudience, *, chat_id: int
     ) -> BroadcastDraft:
+        """Start a draft that takes the texts and the photo from the messages in ``chat_id``."""
         now = self._now()
         async with self._session_factory() as session:
             async with session.begin():
@@ -145,6 +148,7 @@ class BroadcastService:
                 )
                 session.add(broadcast)
                 await session.flush()
+                await self._bind_draft(session, broadcast.id, admin_telegram_id, chat_id)
                 return BroadcastDraft(
                     broadcast.id,
                     admin_telegram_id,
@@ -204,6 +208,22 @@ class BroadcastService:
             )
             return await self._draft_view(session, broadcast) if broadcast is not None else None
 
+    async def pending_draft(self, admin_telegram_id: int, chat_id: int) -> BroadcastDraft | None:
+        """Draft that is waiting for a message of the admin in this chat."""
+        async with self._session_factory() as session:
+            broadcast = await session.scalar(
+                select(Broadcast)
+                .join(User, User.telegram_id == Broadcast.created_by_telegram_id)
+                .join(FsmState, and_(FsmState.user_id == User.id, FsmState.scope == _DRAFT_SCOPE))
+                .where(
+                    Broadcast.created_by_telegram_id == admin_telegram_id,
+                    Broadcast.status == BroadcastStatus.DRAFT,
+                    FsmState.data["broadcast_id"].as_integer() == Broadcast.id,
+                    FsmState.data["chat_id"].as_string() == str(chat_id),
+                )
+            )
+            return await self._draft_view(session, broadcast) if broadcast is not None else None
+
     async def confirm(self, broadcast_id: int) -> BroadcastReport:
         now = self._now()
         async with self._session_factory() as session:
@@ -244,6 +264,7 @@ class BroadcastService:
                 broadcast.status = BroadcastStatus.READY if total else BroadcastStatus.COMPLETED
                 if not total:
                     broadcast.completed_at = now
+                await self._unbind_draft(session, broadcast_id)
                 return BroadcastReport(
                     broadcast_id,
                     broadcast.status,
@@ -259,6 +280,7 @@ class BroadcastService:
             async with session.begin():
                 broadcast = await self._draft_for_update(session, broadcast_id)
                 broadcast.status = BroadcastStatus.CANCELLED
+                await self._unbind_draft(session, broadcast_id)
 
     async def report(self, broadcast_id: int) -> BroadcastReport | None:
         async with self._session_factory() as session:
@@ -268,6 +290,31 @@ class BroadcastService:
             counts = await broadcast_delivery_counts(session, broadcast_id)
             transient = await self._transient_count(session, broadcast_id)
             return self._report(broadcast, counts, transient)
+
+    async def _bind_draft(
+        self, session: AsyncSession, broadcast_id: int, admin_telegram_id: int, chat_id: int
+    ) -> None:
+        state = {"state": "draft", "data": {"broadcast_id": broadcast_id, "chat_id": chat_id}}
+        user_id = await session.scalar(select(User.id).where(User.telegram_id == admin_telegram_id))
+        if user_id is None:
+            return
+        await session.execute(
+            pg_insert(FsmState)
+            .values(user_id=user_id, scope=_DRAFT_SCOPE, **state)
+            .on_conflict_do_update(
+                index_elements=[FsmState.user_id, FsmState.scope],
+                set_={**state, "updated_at": self._now()},
+            )
+        )
+
+    @staticmethod
+    async def _unbind_draft(session: AsyncSession, broadcast_id: int) -> None:
+        await session.execute(
+            delete(FsmState).where(
+                FsmState.scope == _DRAFT_SCOPE,
+                FsmState.data["broadcast_id"].as_integer() == broadcast_id,
+            )
+        )
 
     async def _draft_for_update(self, session: AsyncSession, broadcast_id: int) -> Broadcast:
         broadcast = await session.get(Broadcast, broadcast_id, with_for_update=True)

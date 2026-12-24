@@ -27,11 +27,14 @@ from terricon_events_bot.infrastructure.database import create_engine, create_se
 from terricon_events_bot.infrastructure.models import (
     Broadcast,
     BroadcastDelivery,
+    FsmState,
     NotificationOutbox,
     User,
 )
 
 pytestmark = pytest.mark.postgres
+
+ADMIN_CHAT = -1_001_234
 
 
 class FrozenClock:
@@ -149,7 +152,7 @@ async def test_broadcast_materializes_localized_audience_and_concurrent_workers(
     await add_user(session_factory, 7_200_003, Locale.RU, active=False)
     clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
-    draft = await service.create_draft(9_000_001, BroadcastAudience.BOTH)
+    draft = await service.create_draft(9_000_001, BroadcastAudience.BOTH, chat_id=ADMIN_CHAT)
     await service.set_body(draft.broadcast_id, Locale.RU, "RU body")
     await service.set_body(draft.broadcast_id, Locale.KZ, "KZ body")
     report = await service.confirm(draft.broadcast_id)
@@ -187,7 +190,7 @@ async def test_broadcast_resumes_after_partial_delivery_and_stale_lease(
     await add_user(session_factory, 7_200_004, Locale.RU)
     clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
-    draft = await service.create_draft(9_000_001, BroadcastAudience.RU)
+    draft = await service.create_draft(9_000_001, BroadcastAudience.RU, chat_id=ADMIN_CHAT)
     body = "A" * 5000
     await service.set_body(draft.broadcast_id, Locale.RU, body)
     await service.set_photo(draft.broadcast_id, "photo-id")
@@ -240,7 +243,9 @@ async def test_telegram_block_closes_all_pending_broadcasts_for_user(
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
     broadcast_ids: list[int] = []
     for body in ("First", "Second"):
-        draft = await service.create_draft(9_000_001 + len(broadcast_ids), BroadcastAudience.RU)
+        draft = await service.create_draft(
+            9_000_001 + len(broadcast_ids), BroadcastAudience.RU, chat_id=ADMIN_CHAT
+        )
         await service.set_body(draft.broadcast_id, Locale.RU, body)
         await service.confirm(draft.broadcast_id)
         broadcast_ids.append(draft.broadcast_id)
@@ -287,7 +292,7 @@ async def test_processing_delivery_without_lease_is_recovered_after_upgrade(
     await add_user(session_factory, 7_200_006, Locale.RU)
     clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
-    draft = await service.create_draft(9_000_010, BroadcastAudience.RU)
+    draft = await service.create_draft(9_000_010, BroadcastAudience.RU, chat_id=ADMIN_CHAT)
     await service.set_body(draft.broadcast_id, Locale.RU, "Recovered")
     await service.confirm(draft.broadcast_id)
     async with session_factory() as session:
@@ -323,7 +328,7 @@ async def test_completed_report_is_sent_without_holding_broadcast_transaction(
     _, session_factory = broadcast_database
     clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
-    draft = await service.create_draft(9_000_020, BroadcastAudience.RU)
+    draft = await service.create_draft(9_000_020, BroadcastAudience.RU, chat_id=ADMIN_CHAT)
     await service.set_body(draft.broadcast_id, Locale.RU, "No recipients")
     await service.confirm(draft.broadcast_id)
     gateway = LockCheckingGateway(session_factory)
@@ -349,7 +354,7 @@ async def test_failed_completed_report_is_retried_after_stale_lease(
     _, session_factory = broadcast_database
     clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
-    draft = await service.create_draft(9_000_021, BroadcastAudience.RU)
+    draft = await service.create_draft(9_000_021, BroadcastAudience.RU, chat_id=ADMIN_CHAT)
     await service.set_body(draft.broadcast_id, Locale.RU, "Retry report")
     await service.confirm(draft.broadcast_id)
 
@@ -389,7 +394,7 @@ async def test_report_with_an_undecodable_answer_is_sent_twice_at_most(
     _, session_factory = broadcast_database
     clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
-    draft = await service.create_draft(9_000_022, BroadcastAudience.RU)
+    draft = await service.create_draft(9_000_022, BroadcastAudience.RU, chat_id=ADMIN_CHAT)
     await service.set_body(draft.broadcast_id, Locale.RU, "No recipients")
     await service.confirm(draft.broadcast_id)
     gateway = UndecodableReportGateway()
@@ -416,7 +421,7 @@ async def test_single_locale_broadcast_keeps_confirmed_audience_language(
     user_id = await add_user(session_factory, 7_200_007, Locale.RU)
     clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
-    draft = await service.create_draft(9_000_022, BroadcastAudience.RU)
+    draft = await service.create_draft(9_000_022, BroadcastAudience.RU, chat_id=ADMIN_CHAT)
     await service.set_body(draft.broadcast_id, Locale.RU, "RU audience")
     await service.confirm(draft.broadcast_id)
     async with session_factory() as session:
@@ -452,7 +457,7 @@ async def test_language_switch_between_retries_keeps_the_text_of_the_first_attem
     user_id = await add_user(session_factory, 7_200_008, Locale.RU)
     clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
-    draft = await service.create_draft(9_000_023, BroadcastAudience.BOTH)
+    draft = await service.create_draft(9_000_023, BroadcastAudience.BOTH, chat_id=ADMIN_CHAT)
     await service.set_body(draft.broadcast_id, Locale.RU, "".join(_RU_PARTS))
     await service.set_body(draft.broadcast_id, Locale.KZ, "".join(_KZ_PARTS))
     await service.confirm(draft.broadcast_id)
@@ -483,7 +488,7 @@ async def test_broadcast_language_is_chosen_at_the_first_claim_not_at_confirmati
     user_id = await add_user(session_factory, 7_200_009, Locale.RU)
     clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
-    draft = await service.create_draft(9_000_024, BroadcastAudience.BOTH)
+    draft = await service.create_draft(9_000_024, BroadcastAudience.BOTH, chat_id=ADMIN_CHAT)
     await service.set_body(draft.broadcast_id, Locale.RU, "RU body")
     await service.set_body(draft.broadcast_id, Locale.KZ, "KZ body")
     await service.confirm(draft.broadcast_id)
@@ -507,7 +512,7 @@ async def test_delivery_started_before_the_upgrade_takes_the_current_language_on
     user_id = await add_user(session_factory, 7_200_010, Locale.KZ)
     clock = FrozenClock(datetime(2030, 1, 1, 12, tzinfo=UTC))
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
-    draft = await service.create_draft(9_000_025, BroadcastAudience.BOTH)
+    draft = await service.create_draft(9_000_025, BroadcastAudience.BOTH, chat_id=ADMIN_CHAT)
     await service.set_body(draft.broadcast_id, Locale.RU, "".join(_RU_PARTS))
     await service.set_body(draft.broadcast_id, Locale.KZ, "Қ" * 5000)
     await service.confirm(draft.broadcast_id)
@@ -562,7 +567,7 @@ async def confirmed_broadcast(
     session_factory: async_sessionmaker[AsyncSession], clock: FrozenClock, body: str
 ) -> int:
     service = BroadcastService(session_factory, clock=cast(Clock, clock))
-    draft = await service.create_draft(9_000_031, BroadcastAudience.RU)
+    draft = await service.create_draft(9_000_031, BroadcastAudience.RU, chat_id=ADMIN_CHAT)
     await service.set_body(draft.broadcast_id, Locale.RU, body)
     await service.confirm(draft.broadcast_id)
     return draft.broadcast_id
@@ -692,3 +697,66 @@ async def test_broadcast_delivery_keeps_its_lease_when_the_error_cannot_be_store
         session_factory, cast(BroadcastGateway, gateway), clock=cast(Clock, clock)
     ).run_batch()
     assert result.sent == 1
+
+
+@pytest.mark.asyncio
+async def test_draft_takes_messages_only_in_the_chat_where_it_was_started(
+    broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = broadcast_database
+    admin = 7_200_050
+    await add_user(session_factory, admin, Locale.RU)
+    await add_user(session_factory, admin + 1, Locale.RU)
+    service = BroadcastService(session_factory)
+
+    first = await service.create_draft(admin, BroadcastAudience.RU, chat_id=ADMIN_CHAT)
+
+    in_group = await service.pending_draft(admin, ADMIN_CHAT)
+    assert in_group is not None and in_group.broadcast_id == first.broadcast_id
+    assert await service.pending_draft(admin, admin) is None
+    assert await service.pending_draft(admin + 1, ADMIN_CHAT) is None
+
+    second = await service.create_draft(admin, BroadcastAudience.RU, chat_id=admin)
+
+    in_private = await service.pending_draft(admin, admin)
+    assert in_private is not None and in_private.broadcast_id == second.broadcast_id
+    assert await service.pending_draft(admin, ADMIN_CHAT) is None
+
+
+@pytest.mark.asyncio
+async def test_draft_without_a_chat_is_only_reachable_by_buttons_and_cancel(
+    broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Such a draft was started by a version that did not store the chat."""
+    _, session_factory = broadcast_database
+    admin = 7_200_052
+    await add_user(session_factory, admin, Locale.RU)
+    async with session_factory() as session, session.begin():
+        session.add(Broadcast(created_by_telegram_id=admin, audience=BroadcastAudience.RU))
+    service = BroadcastService(session_factory)
+
+    active = await service.active_draft(admin)
+
+    assert active is not None
+    assert await service.pending_draft(admin, admin) is None
+    await service.cancel(active.broadcast_id)
+    assert await service.active_draft(admin) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["confirm", "cancel"])
+async def test_finished_draft_leaves_no_input_mode(
+    broadcast_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]], finish: str
+) -> None:
+    _, session_factory = broadcast_database
+    admin = 7_200_053
+    await add_user(session_factory, admin, Locale.RU)
+    service = BroadcastService(session_factory)
+    draft = await service.create_draft(admin, BroadcastAudience.RU, chat_id=admin)
+    await service.set_body(draft.broadcast_id, Locale.RU, "Text")
+
+    await getattr(service, finish)(draft.broadcast_id)
+
+    assert await service.pending_draft(admin, admin) is None
+    async with session_factory() as session:
+        assert (await session.scalars(select(FsmState))).all() == []
