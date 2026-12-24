@@ -100,7 +100,7 @@ class CatalogViews(ViewBase):
         if page.stale:
             lines.extend(("", f"⚠️ {self._escape(self._text(locale, 'common.stale_data'))}"))
         if not page.items:
-            lines.extend(("", self._escape(self._text(locale, "events.empty"))))
+            lines.extend(("", self._escape(self._text(locale, self._empty_key(filters)))))
         else:
             lines.extend(self._list_items(locale, page))
 
@@ -144,6 +144,13 @@ class CatalogViews(ViewBase):
         if user.menu_images_enabled and filters.category is not None:
             image = self._assets.category(locale, filters.category)
         return Screen(text="\n".join(lines), keyboard=self._keyboard(rows), image=image)
+
+    def _empty_key(self, filters: CatalogFilter) -> str:
+        if self._filters_narrowed(filters) or filters.category is not None:
+            return "events.empty"
+        if filters.section is CatalogSection.UPCOMING:
+            return "events.empty_upcoming"
+        return "events.empty_archive"
 
     def _programs_list(self, user: User, state: CatalogState, page: CatalogPage) -> Screen:
         locale = user.locale

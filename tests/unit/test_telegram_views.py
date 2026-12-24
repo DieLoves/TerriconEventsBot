@@ -431,3 +431,36 @@ def test_subscription_view_toggles_programs(tmp_path: Path) -> None:
     assert "• 🚀 Новые наборы в программы" in screen.text
     assert "Подписки не выбраны" not in screen.text
     assert ["✓ 🚀 Новые наборы в программы"] in button_rows(screen)
+
+
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        (
+            CatalogFilter.default(CatalogSection.UPCOMING),
+            "Предстоящих мероприятий пока нет. Прошедшие можно посмотреть в разделе «Архив».",
+        ),
+        (CatalogFilter.default(CatalogSection.ARCHIVE), "В архиве пока ничего нет."),  # noqa: RUF001
+        (
+            CatalogFilter(CatalogSection.UPCOMING, CatalogPeriod.DAYS_7),
+            "По выбранным фильтрам мероприятий нет.",
+        ),
+        (
+            CatalogFilter(
+                CatalogSection.UPCOMING, CatalogPeriod.ALL, category=CategorySlug.AI_DATA
+            ),
+            "По выбранным фильтрам мероприятий нет.",
+        ),
+    ],
+)
+def test_empty_catalog_blames_filters_only_when_they_are_set(
+    tmp_path: Path, filters: CatalogFilter, expected: str
+) -> None:
+    empty = CatalogPage(items=(), page=1, pages=1, total=0, stale=False)
+
+    screen = views(tmp_path).catalog_list(user(), CatalogState(filters), empty)
+
+    assert screen.text.endswith(expected)
+    if filters.section is CatalogSection.UPCOMING:
+        labels = [button.text for row in screen.keyboard.inline_keyboard for button in row]
+        assert "📦 Архив" in labels
