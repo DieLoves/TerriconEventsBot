@@ -10,15 +10,15 @@ from typing import Any, Protocol
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from terricon_events_bot.application.clock import Clock, SystemClock, as_utc
+from terricon_events_bot.application.recipients import ACTIVE_DELIVERY, disable_recipient
 from terricon_events_bot.domain.enums import (
-    BroadcastStatus,
     CategorySlug,
     ClassificationStatus,
     DeliveryStatus,
@@ -38,8 +38,6 @@ from terricon_events_bot.domain.links import (
     registration_link,
 )
 from terricon_events_bot.infrastructure.models import (
-    Broadcast,
-    BroadcastDelivery,
     DomainChange,
     Event,
     EventClassification,
@@ -600,13 +598,7 @@ class OutboxService:
                 select(NotificationOutbox)
                 .where(
                     NotificationOutbox.user_id == user_id,
-                    NotificationOutbox.status.in_(
-                        (
-                            DeliveryStatus.PENDING,
-                            DeliveryStatus.PROCESSING,
-                            DeliveryStatus.RETRY_WAIT,
-                        )
-                    ),
+                    NotificationOutbox.status.in_(ACTIVE_DELIVERY),
                 )
                 .order_by(NotificationOutbox.id)
                 .with_for_update()
@@ -1143,105 +1135,7 @@ class DeliveryWorker:
         now = self._now()
         async with self._session_factory() as session:
             async with session.begin():
-                broadcast_ids = set(
-                    (
-                        await session.scalars(
-                            select(BroadcastDelivery.broadcast_id).where(
-                                BroadcastDelivery.user_id == user_id,
-                                BroadcastDelivery.status.in_(
-                                    (
-                                        DeliveryStatus.PENDING,
-                                        DeliveryStatus.PROCESSING,
-                                        DeliveryStatus.RETRY_WAIT,
-                                    )
-                                ),
-                            )
-                        )
-                    ).all()
-                )
-                await session.execute(
-                    update(User).where(User.id == user_id).values(is_active=False)
-                )
-                await session.execute(
-                    update(NotificationOutbox)
-                    .where(
-                        NotificationOutbox.user_id == user_id,
-                        NotificationOutbox.status.in_(
-                            (
-                                DeliveryStatus.PENDING,
-                                DeliveryStatus.PROCESSING,
-                                DeliveryStatus.RETRY_WAIT,
-                            )
-                        ),
-                    )
-                    .values(
-                        status=DeliveryStatus.BLOCKED,
-                        locked_at=None,
-                        last_error_code=code[:128],
-                    )
-                )
-                await session.execute(
-                    update(NotificationDelivery)
-                    .where(
-                        NotificationDelivery.user_id == user_id,
-                        NotificationDelivery.status.in_(
-                            (
-                                DeliveryStatus.PENDING,
-                                DeliveryStatus.PROCESSING,
-                                DeliveryStatus.RETRY_WAIT,
-                            )
-                        ),
-                    )
-                    .values(status=DeliveryStatus.BLOCKED, last_error_code=code[:128])
-                )
-                await session.execute(
-                    update(BroadcastDelivery)
-                    .where(
-                        BroadcastDelivery.user_id == user_id,
-                        BroadcastDelivery.status.in_(
-                            (
-                                DeliveryStatus.PENDING,
-                                DeliveryStatus.PROCESSING,
-                                DeliveryStatus.RETRY_WAIT,
-                            )
-                        ),
-                    )
-                    .values(
-                        status=DeliveryStatus.BLOCKED,
-                        locked_at=None,
-                        last_error_code=code[:128],
-                    )
-                )
-                for broadcast_id in sorted(broadcast_ids):
-                    broadcast = await session.get(Broadcast, broadcast_id, with_for_update=True)
-                    if broadcast is None:
-                        continue
-                    count_rows = (
-                        await session.execute(
-                            select(BroadcastDelivery.status, func.count())
-                            .where(BroadcastDelivery.broadcast_id == broadcast_id)
-                            .group_by(BroadcastDelivery.status)
-                        )
-                    ).all()
-                    counts = {status: count for status, count in count_rows}
-                    broadcast.sent_count = counts.get(DeliveryStatus.SENT, 0)
-                    broadcast.failed_count = counts.get(DeliveryStatus.FAILED, 0) + counts.get(
-                        DeliveryStatus.BLOCKED, 0
-                    )
-                    unfinished = sum(
-                        counts.get(status, 0)
-                        for status in (
-                            DeliveryStatus.PENDING,
-                            DeliveryStatus.PROCESSING,
-                            DeliveryStatus.RETRY_WAIT,
-                        )
-                    )
-                    if unfinished == 0 and broadcast.status in (
-                        BroadcastStatus.READY,
-                        BroadcastStatus.RUNNING,
-                    ):
-                        broadcast.status = BroadcastStatus.COMPLETED
-                        broadcast.completed_at = now
+                await disable_recipient(session, user_id, code, now)
 
     def _now(self) -> datetime:
         return as_utc(self._clock.now(), "Delivery")

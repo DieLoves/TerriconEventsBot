@@ -17,6 +17,11 @@ from terricon_events_bot.application.delivery import (
     UNEXPECTED_ERROR_DELAY,
     TelegramSendError,
 )
+from terricon_events_bot.application.recipients import (
+    broadcast_delivery_counts,
+    disable_recipient,
+    refresh_broadcast,
+)
 from terricon_events_bot.domain.enums import (
     BroadcastAudience,
     BroadcastStatus,
@@ -27,8 +32,6 @@ from terricon_events_bot.infrastructure.models import (
     Broadcast,
     BroadcastDelivery,
     BroadcastLocalization,
-    NotificationDelivery,
-    NotificationOutbox,
     User,
 )
 
@@ -261,7 +264,7 @@ class BroadcastService:
             broadcast = await session.get(Broadcast, broadcast_id)
             if broadcast is None:
                 return None
-            counts = await self._delivery_counts(session, broadcast_id)
+            counts = await broadcast_delivery_counts(session, broadcast_id)
             transient = await self._transient_count(session, broadcast_id)
             return self._report(broadcast, counts, transient)
 
@@ -317,19 +320,6 @@ class BroadcastService:
 
     def _now(self) -> datetime:
         return as_utc(self._clock.now(), "Broadcast")
-
-    @staticmethod
-    async def _delivery_counts(
-        session: AsyncSession, broadcast_id: int
-    ) -> dict[DeliveryStatus, int]:
-        rows = (
-            await session.execute(
-                select(BroadcastDelivery.status, func.count())
-                .where(BroadcastDelivery.broadcast_id == broadcast_id)
-                .group_by(BroadcastDelivery.status)
-            )
-        ).all()
-        return {status: count for status, count in rows}
 
     @staticmethod
     async def _transient_count(session: AsyncSession, broadcast_id: int) -> int:
@@ -561,7 +551,7 @@ class BroadcastWorker:
                 delivery.locked_at = None
                 delivery.next_attempt_at = None
                 delivery.last_error_code = None
-                await self._refresh_broadcast(session, delivery.broadcast_id, now)
+                await refresh_broadcast(session, delivery.broadcast_id, now)
 
     async def _retry(self, delivery_id: int, error: TelegramSendError) -> None:
         now = self._now()
@@ -575,7 +565,7 @@ class BroadcastWorker:
                 delivery.next_attempt_at = now + max(backoff, error.retry_after or timedelta())
                 delivery.locked_at = None
                 delivery.last_error_code = error.code
-                await self._refresh_broadcast(session, delivery.broadcast_id, now)
+                await refresh_broadcast(session, delivery.broadcast_id, now)
 
     async def _record_unexpected_error(self, delivery_id: int) -> None:
         """Allow one more attempt after an unexpected error, like DeliveryWorker."""
@@ -590,7 +580,7 @@ class BroadcastWorker:
                 delivery.next_attempt_at = None if repeated else now + UNEXPECTED_ERROR_DELAY
                 delivery.locked_at = None
                 delivery.last_error_code = UNEXPECTED_ERROR
-                await self._refresh_broadcast(session, delivery.broadcast_id, now)
+                await refresh_broadcast(session, delivery.broadcast_id, now)
 
     async def _fail(self, delivery_id: int, code: str) -> None:
         now = self._now()
@@ -602,7 +592,7 @@ class BroadcastWorker:
                 delivery.status = DeliveryStatus.FAILED
                 delivery.locked_at = None
                 delivery.last_error_code = code[:128]
-                await self._refresh_broadcast(session, delivery.broadcast_id, now)
+                await refresh_broadcast(session, delivery.broadcast_id, now)
 
     async def _block(self, delivery_id: int, user_id: int, code: str) -> None:
         now = self._now()
@@ -611,77 +601,7 @@ class BroadcastWorker:
                 delivery = await session.get(BroadcastDelivery, delivery_id, with_for_update=True)
                 if delivery is None:
                     return
-                broadcast_ids = set(
-                    (
-                        await session.scalars(
-                            select(BroadcastDelivery.broadcast_id).where(
-                                BroadcastDelivery.user_id == user_id,
-                                BroadcastDelivery.status.in_(
-                                    (
-                                        DeliveryStatus.PENDING,
-                                        DeliveryStatus.PROCESSING,
-                                        DeliveryStatus.RETRY_WAIT,
-                                    )
-                                ),
-                            )
-                        )
-                    ).all()
-                )
-                await session.execute(
-                    update(BroadcastDelivery)
-                    .where(
-                        BroadcastDelivery.user_id == user_id,
-                        BroadcastDelivery.status.in_(
-                            (
-                                DeliveryStatus.PENDING,
-                                DeliveryStatus.PROCESSING,
-                                DeliveryStatus.RETRY_WAIT,
-                            )
-                        ),
-                    )
-                    .values(
-                        status=DeliveryStatus.BLOCKED,
-                        locked_at=None,
-                        last_error_code=code[:128],
-                    )
-                )
-                await session.execute(
-                    update(User).where(User.id == user_id).values(is_active=False)
-                )
-                await session.execute(
-                    update(NotificationOutbox)
-                    .where(
-                        NotificationOutbox.user_id == user_id,
-                        NotificationOutbox.status.in_(
-                            (
-                                DeliveryStatus.PENDING,
-                                DeliveryStatus.PROCESSING,
-                                DeliveryStatus.RETRY_WAIT,
-                            )
-                        ),
-                    )
-                    .values(
-                        status=DeliveryStatus.BLOCKED,
-                        locked_at=None,
-                        last_error_code=code[:128],
-                    )
-                )
-                await session.execute(
-                    update(NotificationDelivery)
-                    .where(
-                        NotificationDelivery.user_id == user_id,
-                        NotificationDelivery.status.in_(
-                            (
-                                DeliveryStatus.PENDING,
-                                DeliveryStatus.PROCESSING,
-                                DeliveryStatus.RETRY_WAIT,
-                            )
-                        ),
-                    )
-                    .values(status=DeliveryStatus.BLOCKED, last_error_code=code[:128])
-                )
-                for broadcast_id in sorted(broadcast_ids):
-                    await self._refresh_broadcast(session, broadcast_id, now)
+                await disable_recipient(session, user_id, code, now)
 
     async def _send_completed_reports(self) -> None:
         claims = await self._claim_completed_reports()
@@ -732,7 +652,7 @@ class BroadcastWorker:
             )
             if broadcast is None:
                 return
-            counts = await BroadcastService._delivery_counts(session, broadcast_id)
+            counts = await broadcast_delivery_counts(session, broadcast_id)
             transient = await BroadcastService._transient_count(session, broadcast_id)
             report = BroadcastService._report(broadcast, counts, transient)
             admin_telegram_id = broadcast.created_by_telegram_id
@@ -757,30 +677,6 @@ class BroadcastWorker:
                     )
                     .values(report_sent_at=sent_at, report_locked_at=None)
                 )
-
-    async def _refresh_broadcast(
-        self, session: AsyncSession, broadcast_id: int, now: datetime
-    ) -> None:
-        broadcast = await session.get(Broadcast, broadcast_id, with_for_update=True)
-        if broadcast is None:
-            return
-        await session.flush()
-        counts = await BroadcastService._delivery_counts(session, broadcast_id)
-        broadcast.sent_count = counts.get(DeliveryStatus.SENT, 0)
-        broadcast.failed_count = counts.get(DeliveryStatus.FAILED, 0) + counts.get(
-            DeliveryStatus.BLOCKED, 0
-        )
-        unfinished = sum(
-            counts.get(status, 0)
-            for status in (
-                DeliveryStatus.PENDING,
-                DeliveryStatus.PROCESSING,
-                DeliveryStatus.RETRY_WAIT,
-            )
-        )
-        if unfinished == 0:
-            broadcast.status = BroadcastStatus.COMPLETED
-            broadcast.completed_at = now
 
     def _now(self) -> datetime:
         return as_utc(self._clock.now(), "Broadcast")
