@@ -64,8 +64,8 @@ telegram/views/
 - [ ] **4. `application/sync/`.** `_merge_events` (270 строк) разбивается на шаги.
 - [ ] **5. `telegram/views/`.**
 - [ ] **6. Мёртвый код.** `SqlAlchemyUnitOfWork` с двумя тестами, `TerriconClient.fetch` (тесты повторов переходят на
-  `fetch_detailed`), восемь строк локализации без обращений: `common.next`, `common.confirm`, `common.close`,
-  `common.loading`, `events.title`, `subscriptions.categories`, `subscriptions.saved`, `errors.invalid_link`.
+  `fetch_detailed`), девять строк локализации без обращений: `common.next`, `common.confirm`, `common.close`,
+  `common.loading`, `events.title`, `events.all`, `subscriptions.categories`, `subscriptions.saved`, `errors.invalid_link`.
 
 ## Часть B. Хвосты этапа 2
 
