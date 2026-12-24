@@ -65,6 +65,9 @@ pytestmark = pytest.mark.postgres
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ALMATY = ZoneInfo("Asia/Almaty")
 QUIET_HOURS = QuietHours(ALMATY, time(22), time(9))
+# How a digest shows the changes ADDRESS and FORMAT.
+ADDRESS_LINE = "📍 Адрес: A → B"
+FORMAT_LINE = "💻 Формат: Онлайн → Офлайн"
 
 
 class FrozenClock:
@@ -309,7 +312,7 @@ async def test_materialization_waits_for_categories_from_pending_classification(
         NotificationType.IMPORTANT_CHANGE,
         old_categories=(CategorySlug.AI_DATA,),
         new_categories=(CategorySlug.AI_DATA,),
-        change_data={"titles": {"old": "Old", "new": "New"}},
+        change_data={"titles": {"old": {"ru": "Old"}, "new": {"ru": "New"}}},
         created_at=datetime(2030, 1, 1, 7, tzinfo=UTC),
     )
     now = datetime(2030, 1, 1, 7, tzinfo=UTC)
@@ -748,7 +751,7 @@ async def test_quiet_hours_merge_changes_and_deduplicate_event_in_one_batch(
         NotificationType.IMPORTANT_CHANGE,
         old_categories=(CategorySlug.OTHER,),
         new_categories=(CategorySlug.OTHER,),
-        change_data={"titles": {"old": "A", "new": "B"}},
+        change_data={"titles": {"old": {"ru": "A"}, "new": {"ru": "B"}}},
     )
 
     second = await service.materialize()
@@ -1464,7 +1467,7 @@ async def test_digest_names_every_field_changed_overnight(
     result = await delivery_worker(session_factory, gateway, clock).run_batch()
 
     ((_, message),) = gateway.calls
-    assert message.endswith("Изменено: адрес, формат")
+    assert message.endswith(f"{FORMAT_LINE}\n{ADDRESS_LINE}")
     assert result.sent == 1
     assert await delivery_statuses(session_factory) == [DeliveryStatus.SENT] * 4
 
@@ -1523,7 +1526,7 @@ async def test_event_returned_with_a_new_address_is_a_change_of_the_address_only
 
     ((_, message),) = gateway.calls
     assert "Событие отменено" not in message
-    assert message.endswith("Изменено: адрес")
+    assert message.endswith(ADDRESS_LINE)
 
 
 @pytest.mark.asyncio
@@ -1937,6 +1940,38 @@ FORMAT: dict[str, object] = {"format": {"old": "online", "new": "offline"}}
 DAY = datetime(2030, 1, 1, 7, tzinfo=UTC)  # 12:00 Almaty
 
 
+@pytest.mark.asyncio
+async def test_change_invisible_to_the_user_is_skipped_and_the_other_language_gets_it(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4500901, SubscriptionMode.ALL)
+    kz_user = await add_user(session_factory, 4500902, SubscriptionMode.ALL)
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(update(User).where(User.id == kz_user).values(locale=Locale.KZ))
+    event_id = await add_event(session_factory, 5500901, "Same", DAY + timedelta(days=3))
+    await add_change(
+        session_factory,
+        event_id,
+        2,
+        NotificationType.IMPORTANT_CHANGE,
+        change_data={
+            "titles": {"old": {"ru": "Same", "kz": "Ескі"}, "new": {"ru": "Same", "kz": "Жаңа"}}
+        },
+    )
+    clock = FrozenClock(DAY)
+    gateway = FakeGateway()
+    await outbox_service(session_factory, clock).materialize()
+
+    result = await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    ((telegram_id, message),) = gateway.calls
+    assert telegram_id == 4500902
+    assert message.endswith("Ескі → Жаңа")
+    assert (result.sent, result.skipped) == (1, 1)
+
+
 async def deliver(
     session_factory: async_sessionmaker[AsyncSession],
     clock: FrozenClock,
@@ -1998,7 +2033,7 @@ async def test_change_is_not_lost_when_the_return_is_not_in_the_batch_yet(
 
     assert early == []
     (message,) = late
-    assert message.endswith("Изменено: адрес")
+    assert message.endswith(ADDRESS_LINE)
     assert held == [DeliveryStatus.PENDING] * 2
     assert emptied.status is DeliveryStatus.SKIPPED
     assert await delivery_statuses(session_factory) == [DeliveryStatus.SENT] * 3
@@ -2026,7 +2061,7 @@ async def test_change_of_the_first_daytime_run_joins_the_waiting_night_batch(
 
     (message,) = await deliver(session_factory, clock)
 
-    assert message.endswith("Изменено: адрес")
+    assert message.endswith(ADDRESS_LINE)
 
 
 @pytest.mark.parametrize("already_stored", [True, False])
@@ -2098,7 +2133,7 @@ async def test_returned_event_that_was_never_announced_is_announced_as_new_once(
 
     assert hidden == []
     assert returned == ["🆕 Новые мероприятия\n\n• Fresh\n📅 05.01.2030 05:00"]
-    assert moved.endswith("Изменено: адрес")
+    assert moved.endswith(ADDRESS_LINE)
     assert "Событие отменено" in cancelled
 
 
@@ -2173,8 +2208,8 @@ async def test_held_delivery_is_sent_when_the_blocking_change_is_for_other_users
     assert (held.changes, held.deliveries, held.outboxes) == (1, 1, 0)
     messages = dict(gateway.calls)
     assert len(gateway.calls) == 2
-    assert messages[4500051].endswith("Изменено: адрес")
-    assert messages[4500052].endswith("Изменено: формат")
+    assert messages[4500051].endswith(ADDRESS_LINE)
+    assert messages[4500052].endswith(FORMAT_LINE)
 
 
 @pytest.mark.asyncio
@@ -2207,7 +2242,7 @@ async def test_free_delivery_is_bundled_by_a_run_without_new_changes(
     assert held == []
     assert (result.changes, result.deliveries, result.outboxes) == (0, 0, 1)
     (message,) = await send_without_new_changes(session_factory, clock)
-    assert message.endswith("Изменено: адрес")
+    assert message.endswith(ADDRESS_LINE)
 
 
 @pytest.mark.asyncio
@@ -2302,7 +2337,7 @@ async def test_unexpected_error_of_one_batch_does_not_stop_the_others(
         await delivery_worker(session_factory, gateway, clock).run_batch()
 
     message = dict(gateway.calls)[4600002]
-    assert message.endswith("Изменено: адрес, формат")
+    assert message.endswith(f"{FORMAT_LINE}\n{ADDRESS_LINE}")
     (outbox,) = await user_outboxes(session_factory, second)
     assert outbox.status is DeliveryStatus.SENT
 
@@ -2390,7 +2425,7 @@ async def test_delivery_held_by_an_unfinished_batch_is_released_with_it(
     assert (held.deliveries, held.outboxes, still_held.outboxes) == (1, 0, 0)
     assert (released.changes, released.outboxes) == (0, 1)
     (message,) = await send_without_new_changes(session_factory, clock)
-    assert message.endswith("Изменено: формат")
+    assert message.endswith(FORMAT_LINE)
 
 
 @pytest.mark.asyncio
@@ -2502,7 +2537,7 @@ async def test_digest_with_an_undecodable_reply_is_sent_twice_and_reported_once(
             self, telegram_id: int, message: str, buttons: Sequence[EventButton] = ()
         ) -> int:
             await super().send_message(telegram_id, message, buttons)
-            if message.endswith("Изменено: адрес"):
+            if message.endswith(ADDRESS_LINE):
                 raise UNDECODABLE
             return 1
 
@@ -2539,7 +2574,7 @@ async def test_digest_with_an_undecodable_reply_is_sent_twice_and_reported_once(
             await alerts.dispatch()
 
     endings = [message.rpartition("\n")[2] for _, message in gateway.calls]
-    assert endings == ["Изменено: адрес", "Изменено: адрес", "Изменено: формат"]
+    assert endings == [ADDRESS_LINE, ADDRESS_LINE, FORMAT_LINE]
     (alert,) = alert_gateway.messages
     assert "outbox_prolonged_failure" in alert and "unexpected_error" in alert
     assert await delivery_statuses(session_factory) == [DeliveryStatus.FAILED, DeliveryStatus.SENT]
@@ -2663,7 +2698,7 @@ async def test_unexpected_error_during_assembly_is_retried_once(
         assert second is None
         ((_, announcement),) = gateway.calls
         assert announcement.startswith("🆕")
-        assert message.endswith("Изменено: адрес")
+        assert message.endswith(ADDRESS_LINE)
     else:
         # The announcement is lost, so the change introduces the event.
         assert (second, gateway.calls) == ("KeyError", [])
@@ -2733,7 +2768,7 @@ async def test_change_does_not_overtake_an_announcement_after_a_crash_before_ass
 
     assert overtaking == []
     assert announcement.startswith("🆕")
-    assert change.endswith("Изменено: адрес")
+    assert change.endswith(ADDRESS_LINE)
 
 
 @pytest.mark.asyncio
@@ -2778,7 +2813,7 @@ async def test_later_unassembled_batch_waits_for_the_earlier_one_but_not_the_oth
     assert (error, gateway.calls) == ("KeyError", [])
     assert (earlier.status, later.status) == (DeliveryStatus.RETRY_WAIT, DeliveryStatus.SKIPPED)
     assert announcement.startswith("🆕")
-    assert change.endswith("Изменено: адрес")
+    assert change.endswith(ADDRESS_LINE)
 
 
 @pytest.mark.parametrize("returned", [True, False])

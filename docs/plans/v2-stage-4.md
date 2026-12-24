@@ -35,7 +35,7 @@
 
 ## Задачи
 
-- [ ] **1. «Было → стало».** `application/notifications/changes.py`: `visible_changes(changes, locale)` — что
+- [x] **1. «Было → стало».** `application/notifications/changes.py`: `visible_changes(changes, locale)` — что
   показать получателю; `digest.py` выводит строки, `assembly.py` закрывает запись без видимых изменений как `skipped`.
   `DigestEntry.changed_fields` удаляется.
   Тесты: дата в одном году и в разных; формат; пропавший адрес словами; название на языке получателя; замена ссылки без

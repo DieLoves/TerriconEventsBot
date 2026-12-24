@@ -9,6 +9,7 @@ from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
+from terricon_events_bot.application.notifications.changes import visible_changes
 from terricon_events_bot.application.notifications.conditions import (
     delivery_is_held,
     event_is_unannounced,
@@ -154,7 +155,11 @@ class DigestAssembler:
                 now=now,
                 day_start=day_start,
             )
-            if entry_type is None:
+            if entry_type is None or (
+                entry_type is NotificationType.IMPORTANT_CHANGE
+                # For example, only the title in the other language was corrected.
+                and not visible_changes(changes, locale)
+            ):
                 continue
             titles = {Locale.RU: event.title_ru, Locale.KZ: event.title_kz}
             title = titles[locale] or event.title_ru or event.title_kz
@@ -167,7 +172,6 @@ class DigestAssembler:
                     notification_type=entry_type,
                     title=title or f"Event {event_id}",
                     starts_at=event.starts_at,
-                    changed_fields=tuple(changes),
                     url=(
                         registration_link(event.registration_url, details_url)
                         or normalize_http_url(event.recording_url or "")
