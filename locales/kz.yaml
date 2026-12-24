@@ -115,6 +115,11 @@ notifications:
   no_address: "көрсетілмеген"
   registration_changed: "Тіркелу сілтемесі өзгерді"
   available_again: "Іс-шара қайтадан қолжетімді"
+reminders:
+  day: "Еске салу"
+  hour: "Жақында басталады"
+  today: "бүгін"
+  tomorrow: "ертең"
 settings:
   title: "Баптаулар"
   language: "Интерфейс тілі"

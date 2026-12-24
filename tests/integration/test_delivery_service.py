@@ -23,6 +23,7 @@ from terricon_events_bot.application.notifications import (
     EventButton,
     OutboxService,
     QuietHours,
+    ReminderService,
     TelegramSendError,
 )
 from terricon_events_bot.application.notifications.assembly import DigestAssembler
@@ -2554,6 +2555,7 @@ async def test_digest_with_an_undecodable_reply_is_sent_twice_and_reported_once(
     alerts = AdminAlertService(session_factory, alert_gateway, clock=clock)
     foundation = SimpleNamespace(
         outbox_service=outbox_service(session_factory, clock),
+        reminder_service=ReminderService(session_factory, QUIET_HOURS, clock=clock),
         delivery_worker=delivery_worker(session_factory, gateway, clock),
     )
     jobs = RuntimeJobs(

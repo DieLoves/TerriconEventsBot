@@ -21,6 +21,7 @@ from terricon_events_bot.application.notifications import (
     DigestRenderer,
     OutboxService,
     QuietHours,
+    ReminderService,
 )
 from terricon_events_bot.application.operations import (
     AdvisoryJobCoordinator,
@@ -67,6 +68,7 @@ class Foundation:
     groq_adapter: GroqEventAdapter
     classification_worker: ClassificationWorker
     outbox_service: OutboxService
+    reminder_service: ReminderService
     delivery_worker: DeliveryWorker
     feedback_service: FeedbackService
     admin_service: AdminService
@@ -155,6 +157,7 @@ def build_foundation(settings: Settings, project_root: Path) -> Foundation:
         session_factory,
         quiet_hours,
     )
+    reminder_service = ReminderService(session_factory, quiet_hours)
     delivery_worker = DeliveryWorker(
         session_factory,
         AiogramTelegramGateway(bot),
@@ -242,6 +245,7 @@ def build_foundation(settings: Settings, project_root: Path) -> Foundation:
         groq_adapter=groq_adapter,
         classification_worker=classification_worker,
         outbox_service=outbox_service,
+        reminder_service=reminder_service,
         delivery_worker=delivery_worker,
         feedback_service=feedback_service,
         admin_service=admin_service,

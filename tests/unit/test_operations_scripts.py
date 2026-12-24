@@ -70,7 +70,7 @@ case "$*" in
     run*) printf 'container-id\\n' ;;
     *pg_isready*) exit 0 ;;
     *pg_restore*) exit 0 ;;
-    *version_num*) printf '0020_event_attendance\\n' ;;
+    *version_num*) printf '0021_reminder_key\\n' ;;
     *information_schema.tables*) printf '27\\n' ;;
     'rm --force'*) exit 0 ;;
     *) exit 2 ;;
@@ -88,7 +88,7 @@ esac
     output = run_script("restore-smoke.sh", env=env, argument=str(archive))
 
     calls = log_path.read_text(encoding="utf-8")
-    assert output == "Restore smoke OK: revision 0020_event_attendance, public tables 27."
+    assert output == "Restore smoke OK: revision 0021_reminder_key, public tables 27."
     assert "run --detach" in calls
     assert "pg_restore --exit-on-error" in calls
     assert "rm --force terricon-restore-smoke-" in calls
@@ -119,4 +119,4 @@ esac
     with pytest.raises(subprocess.CalledProcessError) as caught:
         run_script("restore-smoke.sh", env=env, argument=str(archive))
 
-    assert "expected 0020_event_attendance" in caught.value.stderr
+    assert "expected 0021_reminder_key" in caught.value.stderr

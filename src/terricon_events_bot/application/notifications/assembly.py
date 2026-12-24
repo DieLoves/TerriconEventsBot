@@ -5,9 +5,8 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import aliased
 
 from terricon_events_bot.application.notifications.changes import visible_changes
 from terricon_events_bot.application.notifications.conditions import (
@@ -19,15 +18,18 @@ from terricon_events_bot.application.notifications.digest import (
     DigestRenderer,
     digest_entry_type,
 )
+from terricon_events_bot.application.notifications.event_texts import (
+    event_title,
+    event_url,
+    with_event_texts,
+)
 from terricon_events_bot.application.notifications.payload import digest_payload, is_unassembled
 from terricon_events_bot.application.notifications.quiet_hours import QuietHours, local_day_start
 from terricon_events_bot.domain.enums import DeliveryStatus, Locale, NotificationType
 from terricon_events_bot.domain.event_changes import merge_diffs
-from terricon_events_bot.domain.links import normalize_http_url, registration_link
 from terricon_events_bot.infrastructure.models import (
     DomainChange,
     Event,
-    EventLocalization,
     NotificationDelivery,
     NotificationOutbox,
     User,
@@ -94,35 +96,28 @@ class DigestAssembler:
     async def _batch_rows(session: AsyncSession, outbox_id: int) -> Sequence[Any]:
         # One statement: the event, its texts and its waiting changes must come from one
         # snapshot, or a sync committing in between would mix two revisions of the event.
-        ru, kz = aliased(EventLocalization), aliased(EventLocalization)
         return (
             await session.execute(
-                select(
-                    NotificationDelivery.id,
-                    NotificationDelivery.event_id,
-                    NotificationDelivery.notification_type,
-                    DomainChange.change_data,
-                    Event.starts_at,
-                    Event.is_available,
-                    Event.registration_url,
-                    Event.recording_url,
-                    Event.event_type,
-                    ru.title.label("title_ru"),
-                    kz.title.label("title_kz"),
-                    ru.details_url.label("details_url_ru"),
-                    kz.details_url.label("details_url_kz"),
-                    delivery_is_held().label("is_held"),
-                    event_is_unannounced().label("is_unannounced"),
-                )
-                .join(DomainChange, DomainChange.id == NotificationDelivery.domain_change_id)
-                .join(Event, Event.id == NotificationDelivery.event_id)
-                .outerjoin(ru, and_(ru.event_id == Event.id, ru.locale == Locale.RU))
-                .outerjoin(kz, and_(kz.event_id == Event.id, kz.locale == Locale.KZ))
-                .where(NotificationDelivery.outbox_id == outbox_id)
-                .order_by(
-                    NotificationDelivery.event_id,
-                    NotificationDelivery.event_revision,
-                    NotificationDelivery.id,
+                with_event_texts(
+                    select(
+                        NotificationDelivery.id,
+                        NotificationDelivery.event_id,
+                        NotificationDelivery.notification_type,
+                        DomainChange.change_data,
+                        Event.starts_at,
+                        Event.is_available,
+                        Event.event_type,
+                        delivery_is_held().label("is_held"),
+                        event_is_unannounced().label("is_unannounced"),
+                    )
+                    .join(DomainChange, DomainChange.id == NotificationDelivery.domain_change_id)
+                    .join(Event, Event.id == NotificationDelivery.event_id)
+                    .where(NotificationDelivery.outbox_id == outbox_id)
+                    .order_by(
+                        NotificationDelivery.event_id,
+                        NotificationDelivery.event_revision,
+                        NotificationDelivery.id,
+                    )
                 )
             )
         ).all()
@@ -161,21 +156,14 @@ class DigestAssembler:
                 and not visible_changes(changes, locale)
             ):
                 continue
-            titles = {Locale.RU: event.title_ru, Locale.KZ: event.title_kz}
-            title = titles[locale] or event.title_ru or event.title_kz
-            details = {Locale.RU: event.details_url_ru, Locale.KZ: event.details_url_kz}
-            details_url = details[locale] or event.details_url_ru or event.details_url_kz
             entries.append(
                 DigestEntry(
                     event_id=event_id,
                     delivery_ids=tuple(row.id for row in event_rows),
                     notification_type=entry_type,
-                    title=title or f"Event {event_id}",
+                    title=event_title(event, locale),
                     starts_at=event.starts_at,
-                    url=(
-                        registration_link(event.registration_url, details_url)
-                        or normalize_http_url(event.recording_url or "")
-                    ),
+                    url=event_url(event, locale),
                     event_type=event.event_type,
                     changes=changes,
                 )

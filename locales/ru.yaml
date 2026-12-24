@@ -115,6 +115,11 @@ notifications:
   no_address: "не указан"
   registration_changed: "Ссылка на регистрацию изменилась"
   available_again: "Мероприятие снова доступно"
+reminders:
+  day: "Напоминание"
+  hour: "Скоро начало"
+  today: "сегодня"
+  tomorrow: "завтра"
 settings:
   title: "Настройки"
   language: "Язык интерфейса"

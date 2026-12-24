@@ -24,7 +24,7 @@ from terricon_events_bot.infrastructure.models import (
 
 T = TypeVar("T")
 APP_HEARTBEAT_NAME = "terricon-events-bot"
-SCHEMA_REVISION = "0020_event_attendance"
+SCHEMA_REVISION = "0021_reminder_key"
 _PROLONGED_QUEUE_AGE = timedelta(hours=1)
 _ALERT_HINTS = {
     MASS_MISSING_ALERT: (

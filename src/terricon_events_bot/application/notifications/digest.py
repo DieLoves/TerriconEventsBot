@@ -10,7 +10,7 @@ from terricon_events_bot.application.notifications.changes import (
     visible_changes,
 )
 from terricon_events_bot.application.notifications.gateway import EventButton
-from terricon_events_bot.domain.enums import Locale, NotificationType
+from terricon_events_bot.domain.enums import EventFormat, Locale, NotificationType, ReminderKind
 from terricon_events_bot.domain.event_kinds import KIND_ICONS, event_kind
 from terricon_events_bot.localization import LocalizationCatalog
 
@@ -34,6 +34,18 @@ class DigestEntry:
     event_type: str | None = None
     # Merged {field: {"old": ..., "new": ...}}, see merge_diffs.
     changes: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ReminderEntry:
+    event_id: int
+    kind: ReminderKind
+    title: str
+    starts_at: datetime
+    event_format: EventFormat
+    address: str | None = None
+    url: str | None = None
+    event_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +109,27 @@ class DigestRenderer:
             chunks.append(self._chunk(current_lines, current_ids, current_items, locale))
         return tuple(chunks)
 
+    def render_reminder(self, entry: ReminderEntry, locale: Locale, now: datetime) -> DigestChunk:
+        local = entry.starts_at.astimezone(self._timezone)
+        today = local.date() == now.astimezone(self._timezone).date()
+        day = self._text(locale, "reminders.today" if today else "reminders.tomorrow")
+        lines = [
+            f"⏰ {self._text(locale, f'reminders.{entry.kind.value}')}: "
+            f"{day}, {local.strftime('%H:%M')}",
+            "",
+            f"• {self._title(entry.title, entry.event_type, locale)}",
+            f"📅 {self._date(entry.starts_at)}",
+        ]
+        if entry.event_format is not EventFormat.UNKNOWN:
+            lines.append(f"💻 {self._text(locale, f'formats.{entry.event_format.value}')}")
+        if entry.address is not None:
+            lines.append(f"📍 {_shorten(' '.join(entry.address.split()), _TITLE_LIMIT)}")
+        if entry.url is not None:
+            lines.append(f"🔗 {entry.url}")
+        text = _truncate_telegram("\n".join(lines), self._text_limit)
+        label = f"📋 {self._text(locale, 'notifications.open_event')}"
+        return DigestChunk(text, (), (EventButton(entry.event_id, label),))
+
     def _chunk(
         self,
         lines: Sequence[str],
@@ -121,10 +154,7 @@ class DigestRenderer:
         return tuple(buttons)
 
     def _entry_text(self, entry: DigestEntry, locale: Locale) -> str:
-        title = " ".join(entry.title.split())[:_TITLE_LIMIT]
-        kind = event_kind(entry.event_type)
-        if kind is not None:
-            title = f"{KIND_ICONS[kind]} {self._text(locale, f'kinds.{kind.value}')}: {title}"
+        title = self._title(entry.title, entry.event_type, locale)
         if entry.notification_type is NotificationType.CANCELLATION:
             lines = [f"• {title}", f"📅 {self._date(entry.starts_at)}"]
             lines.append(f"❌ {self._text(locale, 'notifications.cancelled')}")
@@ -139,6 +169,13 @@ class DigestRenderer:
         if entry.url is not None:
             lines.append(f"🔗 {entry.url}")
         return "\n".join(lines)
+
+    def _title(self, value: str, event_type: str | None, locale: Locale) -> str:
+        title = " ".join(value.split())[:_TITLE_LIMIT]
+        kind = event_kind(event_type)
+        if kind is None:
+            return title
+        return f"{KIND_ICONS[kind]} {self._text(locale, f'kinds.{kind.value}')}: {title}"
 
     def _change_lines(self, changes: VisibleChanges, locale: Locale) -> list[str]:
         lines: list[str] = []
