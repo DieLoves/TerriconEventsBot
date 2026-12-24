@@ -1,10 +1,13 @@
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiogram import Bot
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import (
+    ClientDecodeError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramNetworkError,
@@ -13,6 +16,7 @@ from aiogram.exceptions import (
 from aiogram.methods import SendMessage
 
 from terricon_events_bot.application.delivery import EventButton, TelegramSendError
+from terricon_events_bot.telegram.broadcasts import AiogramBroadcastGateway
 from terricon_events_bot.telegram.delivery import AiogramTelegramGateway
 
 
@@ -102,3 +106,43 @@ async def test_gateway_attaches_event_buttons_only_when_present() -> None:
         [(item.text, item.callback_data) for item in row] for row in keyboard.inline_keyboard
     ] == [[("📋 Открыть в боте", "ne:42")]]
     assert bot.send_message.await_args_list[1].kwargs["reply_markup"] is None
+
+
+SENDS: tuple[Callable[[Bot], Awaitable[int]], ...] = (
+    lambda bot: AiogramTelegramGateway(bot).send_message(1, "text"),
+    lambda bot: AiogramBroadcastGateway(bot).send_message(1, "text"),
+    lambda bot: AiogramBroadcastGateway(bot).send_photo(1, "file-id"),
+)
+
+
+def bot_answering(status_code: int, content: str) -> Bot:
+    """A bot whose session feeds ``content`` through aiogram's real response parsing."""
+    session = AiohttpSession()
+
+    async def make_request(bot: Bot, method: Any, **_: Any) -> Any:
+        return session.check_response(bot, method, status_code, content).result
+
+    session.make_request = make_request  # type: ignore[method-assign]
+    return Bot("123456:abcdefghijklmnopqrstuvwxyzABCDE12345678", session=session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send", SENDS, ids=("digest", "broadcast-text", "broadcast-photo"))
+async def test_html_error_page_is_a_transient_failure(
+    send: Callable[[Bot], Awaitable[int]],
+) -> None:
+    with pytest.raises(TelegramSendError) as caught:
+        await send(bot_answering(502, "<html><h1>502 Bad Gateway</h1></html>"))
+
+    assert caught.value.code == "telegram_transient"
+    assert caught.value.transient
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send", SENDS, ids=("digest", "broadcast-text", "broadcast-photo"))
+async def test_json_of_an_unknown_shape_stays_an_unexpected_failure(
+    send: Callable[[Bot], Awaitable[int]],
+) -> None:
+    # Telegram may have accepted the message, so repeating it must stay limited.
+    with pytest.raises(ClientDecodeError):
+        await send(bot_answering(200, '{"ok": true, "result": {"unexpected": 1}}'))

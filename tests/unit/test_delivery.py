@@ -1,12 +1,15 @@
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+import pytest
 
 from terricon_events_bot.application.delivery import (
     DigestEntry,
     DigestRenderer,
     EventButton,
     QuietHours,
+    digest_entry_type,
 )
 from terricon_events_bot.domain.enums import Locale, NotificationType
 from terricon_events_bot.localization import LocalizationCatalog
@@ -179,3 +182,54 @@ def test_digest_offers_a_bot_button_for_each_event_that_still_has_a_card() -> No
     assert several.buttons[0].label == "📋 Short"
     assert several.buttons[1].label.endswith("…")
     assert len(several.buttons[1].label) <= len("📋 ") + 40
+
+
+NEW = NotificationType.NEW_EVENT
+CHANGE = NotificationType.IMPORTANT_CHANGE
+CANCEL = NotificationType.CANCELLATION
+ADDRESS = {"address": {"old": "A", "new": "B"}}
+GONE = {"is_available": {"old": True, "new": False}}
+BACK = {"is_available": {"old": False, "new": True}}
+NOW = utc(2030, 1, 10, 7)
+DAY_START = utc(2030, 1, 9, 19)
+
+
+@pytest.mark.parametrize(
+    ("types", "changes", "available", "starts_at", "expected"),
+    [
+        ({NEW}, {}, True, NOW + timedelta(days=1), NEW),
+        ({NEW, CANCEL, CHANGE}, {}, True, NOW + timedelta(days=1), NEW),
+        ({NEW}, {}, True, DAY_START, NEW),
+        ({NEW}, {}, True, DAY_START - timedelta(seconds=1), None),
+        ({NEW, CANCEL}, {}, False, NOW + timedelta(days=1), None),
+        ({CHANGE}, ADDRESS, True, NOW + timedelta(seconds=1), CHANGE),
+        ({CHANGE}, ADDRESS, True, NOW, None),
+        ({CHANGE}, BACK, True, NOW + timedelta(days=1), CHANGE),
+        ({CANCEL, CHANGE}, {}, True, NOW + timedelta(days=1), None),
+        ({CANCEL, CHANGE}, ADDRESS, True, NOW + timedelta(days=1), CHANGE),
+        ({CANCEL}, GONE, True, NOW + timedelta(days=1), None),
+        ({CANCEL}, GONE, False, NOW + timedelta(days=1), CANCEL),
+        ({CANCEL, CHANGE}, {**ADDRESS, **GONE}, False, NOW + timedelta(days=1), CANCEL),
+        ({CANCEL}, GONE, False, NOW, None),
+        ({CHANGE}, ADDRESS, False, NOW + timedelta(days=1), None),
+        ({CANCEL, CHANGE}, ADDRESS, False, NOW + timedelta(days=1), None),
+    ],
+)
+def test_digest_entry_type_follows_the_current_state_of_the_event(
+    types: set[NotificationType],
+    changes: dict[str, dict[str, object]],
+    available: bool,
+    starts_at: datetime,
+    expected: NotificationType | None,
+) -> None:
+    assert (
+        digest_entry_type(
+            types,
+            changes,
+            is_available=available,
+            starts_at=starts_at,
+            now=NOW,
+            day_start=DAY_START,
+        )
+        is expected
+    )

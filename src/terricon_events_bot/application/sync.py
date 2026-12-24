@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
@@ -11,7 +12,7 @@ from time import monotonic
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import ColumnElement, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from terricon_events_bot.domain.enums import (
@@ -58,6 +59,9 @@ _THEME_PRIORITY = {theme: index for index, theme in enumerate(SourceTheme)}
 _DEFAULT_TIMEZONE = ZoneInfo("Asia/Almaty")
 _DEFAULT_FALLBACK_ALERT_AFTER = timedelta(hours=24)
 _FALLBACK_ALERT = "sync_source_fallback"
+MASS_MISSING_ALERT = "source_mass_missing"
+_MASS_MISSING_MIN_EVENTS = 5
+_MASS_MISSING_MAX_PERCENT = 10
 _COMMON_FIELDS = (
     "starts_at",
     "event_format",
@@ -67,6 +71,12 @@ _COMMON_FIELDS = (
     "recording_url",
     "poster_url",
 )
+
+
+def missing_code(source_ids: Collection[int]) -> str:
+    """Name a set of missing events, so that a confirmation cannot apply to another set."""
+    value = ",".join(str(source_id) for source_id in sorted(source_ids))
+    return hashlib.sha256(value.encode()).hexdigest()[:6]
 
 
 class TerriconSource(Protocol):
@@ -391,14 +401,23 @@ class SyncService:
         # Only a complete eventsByStage cycle lists every event. getAllEvents lacks
         # programs, so absence during a fallback must not count towards hiding.
         count_missing = full_success and cycle.source is SyncSource.STAGE
+        held_missing: frozenset[int] = frozenset()
+        if count_missing:
+            held_missing = await self._hold_mass_missing(
+                session, sync_state, observed_all, alerts, resolved_alerts
+            )
+        else:
+            self._release_listed_missing(sync_state, observed_all, alerts, resolved_alerts)
         created, updated_events, hidden = await self._merge_events(
             session,
             merged,
             observed_all,
             count_missing,
+            held_missing,
             baseline_before,
             now,
         )
+        await self._prune_confirmed_missing(session, sync_state, observed_all)
 
         baseline_completed = full_success and not baseline_before
         sync_state.last_attempt_at = now
@@ -447,6 +466,88 @@ class SyncService:
                     },
                 },
             )
+
+    async def _hold_mass_missing(
+        self,
+        session: AsyncSession,
+        sync_state: SyncState,
+        observed_all: set[int],
+        alerts: dict[str, _AlertData],
+        resolved_alerts: set[str],
+    ) -> frozenset[int]:
+        """Return missing events that must not be counted: the response looks incomplete."""
+        available = await session.scalar(
+            select(func.count()).select_from(Event).where(Event.is_available.is_(True))
+        )
+        unconfirmed = (
+            await session.scalars(
+                select(Event.source_id)
+                .where(
+                    Event.is_available.is_(True),
+                    Event.source_id.not_in(observed_all | set(sync_state.confirmed_missing_ids)),
+                )
+                .order_by(Event.source_id)
+            )
+        ).all()
+        if (
+            len(unconfirmed) < _MASS_MISSING_MIN_EVENTS
+            or len(unconfirmed) * 100 <= (available or 0) * _MASS_MISSING_MAX_PERCENT
+        ):
+            unconfirmed = []
+        self._set_suspected_missing(sync_state, unconfirmed, alerts, resolved_alerts)
+        return frozenset(unconfirmed)
+
+    @classmethod
+    def _release_listed_missing(
+        cls,
+        sync_state: SyncState,
+        observed_all: set[int],
+        alerts: dict[str, _AlertData],
+        resolved_alerts: set[str],
+    ) -> None:
+        """A suspected event listed by the fallback is not missing any more."""
+        suspected = sync_state.suspected_missing_ids
+        remaining = [source_id for source_id in suspected if source_id not in observed_all]
+        if len(remaining) < len(suspected):
+            cls._set_suspected_missing(sync_state, remaining, alerts, resolved_alerts)
+
+    @staticmethod
+    def _set_suspected_missing(
+        sync_state: SyncState,
+        source_ids: Collection[int],
+        alerts: dict[str, _AlertData],
+        resolved_alerts: set[str],
+    ) -> None:
+        sync_state.suspected_missing_ids = list(source_ids)
+        if not source_ids:
+            resolved_alerts.add(MASS_MISSING_ALERT)
+            return
+        alerts[MASS_MISSING_ALERT] = _AlertData(
+            kind=MASS_MISSING_ALERT,
+            details={"affected": len(source_ids), "code": missing_code(source_ids)},
+        )
+
+    @staticmethod
+    async def _prune_confirmed_missing(
+        session: AsyncSession, sync_state: SyncState, observed_all: set[int]
+    ) -> None:
+        """A confirmation lasts until its event is hidden or listed by either source."""
+        if not sync_state.confirmed_missing_ids:
+            return
+        await session.flush()
+        sync_state.confirmed_missing_ids = list(
+            (
+                await session.scalars(
+                    select(Event.source_id)
+                    .where(
+                        Event.is_available.is_(True),
+                        Event.source_id.in_(sync_state.confirmed_missing_ids),
+                        Event.source_id.not_in(observed_all),
+                    )
+                    .order_by(Event.source_id)
+                )
+            ).all()
+        )
 
     async def _update_endpoint_tracking(
         self,
@@ -582,24 +683,24 @@ class SyncService:
         merged: Mapping[int, _MergedEvent],
         observed_all: set[int],
         count_missing: bool,
+        held_missing: frozenset[int],
         baseline_before: bool,
         now: datetime,
     ) -> tuple[int, int, int]:
         relevant_ids = set(merged) | observed_all
-        db_events: list[Event] = []
-        if relevant_ids:
-            db_events.extend(
-                (
-                    await session.scalars(
-                        select(Event).where(Event.source_id.in_(relevant_ids)).with_for_update()
-                    )
-                ).all()
-            )
+        affected: ColumnElement[bool] = Event.source_id.in_(relevant_ids)
         if count_missing:
-            missing_candidates = select(Event).where(Event.is_available.is_(True))
-            if relevant_ids:
-                missing_candidates = missing_candidates.where(Event.source_id.not_in(relevant_ids))
-            db_events.extend((await session.scalars(missing_candidates.with_for_update())).all())
+            affected = or_(affected, Event.is_available.is_(True))
+        # Lock order shared with ClassificationWorker and AdminService: events, then
+        # event_classifications, each by ascending ID. FOR NO KEY UPDATE lets other
+        # transactions insert rows that reference these events.
+        db_events = list(
+            (
+                await session.scalars(
+                    select(Event).where(affected).order_by(Event.id).with_for_update(key_share=True)
+                )
+            ).all()
+        )
         events_by_source = {event.source_id: event for event in db_events}
         new_source_ids: set[int] = set()
         for source_id, incoming in merged.items():
@@ -631,6 +732,21 @@ class SyncService:
         await session.flush()
 
         event_ids = [event.id for event in db_events]
+        classifications: dict[int, EventClassification] = {}
+        if event_ids:
+            # Locked before localizations and categories are read: the worker writes
+            # them while it holds the classification row.
+            classifications = {
+                classification.event_id: classification
+                for classification in (
+                    await session.scalars(
+                        select(EventClassification)
+                        .where(EventClassification.event_id.in_(event_ids))
+                        .order_by(EventClassification.event_id)
+                        .with_for_update()
+                    )
+                ).all()
+            }
         localization_rows = (
             (
                 await session.scalars(
@@ -644,7 +760,6 @@ class SyncService:
         for row in localization_rows:
             localizations[row.event_id][row.locale] = row
         categories: dict[int, list[str]] = defaultdict(list)
-        classifications: dict[int, EventClassification] = {}
         if event_ids:
             category_rows = (
                 await session.execute(
@@ -655,16 +770,6 @@ class SyncService:
             ).all()
             for event_id, category in category_rows:
                 categories[event_id].append(category.value)
-            classifications = {
-                classification.event_id: classification
-                for classification in (
-                    await session.scalars(
-                        select(EventClassification).where(
-                            EventClassification.event_id.in_(event_ids)
-                        )
-                    )
-                ).all()
-            }
 
         created = len(new_source_ids)
         updated_events = 0
@@ -695,6 +800,7 @@ class SyncService:
                 material_changed = True
                 event.is_available = True
                 event.state = EventState.ACTIVE
+                event.hidden_at = None
             event.missing_streak = 0
             event.last_seen_at = now
 
@@ -823,7 +929,7 @@ class SyncService:
         for event in db_events:
             if not count_missing or not event.is_available:
                 continue
-            if event.source_id in observed_all:
+            if event.source_id in observed_all or event.source_id in held_missing:
                 continue
             event.missing_streak += 1
             if event.missing_streak < 2:
@@ -832,6 +938,7 @@ class SyncService:
             old_important = self._important_snapshot(event, old_localization_data)
             event.is_available = False
             event.state = EventState.HIDDEN
+            event.hidden_at = now
             event.revision += 1
             new_important = self._important_snapshot(event, old_localization_data)
             event.important_hash = important_hash(new_important)
@@ -1053,6 +1160,7 @@ class SyncService:
                     )
                 )
             else:
+                # The admin gets one message per episode: a newer last_seen_at would make
+                # AdminAlertService send the alert again.
                 alert.details = alert_data.details
                 alert.occurrence_count += 1
-                alert.last_seen_at = now

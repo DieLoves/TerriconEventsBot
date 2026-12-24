@@ -22,6 +22,8 @@ _SENSITIVE_KEYS = {
 }
 # At INFO these write several lines per scheduled job and per HTTP request.
 _NOISY_LOGGERS = ("apscheduler", "httpx")
+# A SQLSTATE is five characters, often all digits, which would pass for a Telegram ID.
+_SQLSTATE_PATTERN = re.compile(r"[0-9A-Z]{5}")
 _STANDARD_LOG_RECORD_KEYS = set(logging.makeLogRecord({}).__dict__)
 
 
@@ -42,6 +44,8 @@ class Redactor:
     def _value(self, key: str, value: Any, active_containers: set[int]) -> Any:
         if key.lower() in _SENSITIVE_KEYS:
             return "[REDACTED]"
+        if key == "sqlstate" and isinstance(value, str) and _SQLSTATE_PATTERN.fullmatch(value):
+            return value
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, int):

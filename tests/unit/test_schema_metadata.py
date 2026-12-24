@@ -50,6 +50,7 @@ def test_critical_indexes_are_declared() -> None:
         "ix_notification_outbox_pending_available",
         "ix_notification_outbox_claimable",
         "ix_notification_outbox_active_user_id",
+        "uq_notification_outbox_active_batch_key",
         "ix_notification_deliveries_outbox_id_status",
         "ix_notification_deliveries_unbundled_user_id_id",
         "ix_domain_changes_unmaterialized",
@@ -92,7 +93,7 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
     revisions = list(scripts.walk_revisions(base="base", head="heads"))
 
-    assert scripts.get_heads() == ["0013_default_subscriptions"]
+    assert scripts.get_heads() == ["0018_hidden_at"]
     assert [revision.revision for revision in reversed(revisions)] == [
         "0001_core",
         "0002_sync_subscriptions",
@@ -107,6 +108,11 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
         "0011_groq_shared_quota",
         "0012_hybrid_source",
         "0013_default_subscriptions",
+        "0014_mass_missing",
+        "0015_active_batch_key",
+        "0016_skipped_delivery",
+        "0017_broadcast_locale",
+        "0018_hidden_at",
     ]
 
 
@@ -126,3 +132,4 @@ def test_broadcast_schema_tracks_restart_and_final_report_progress() -> None:
     assert "report_locked_at" in broadcasts.c
     assert "locked_at" in deliveries.c
     assert "telegram_message_ids" in deliveries.c
+    assert "locale" in deliveries.c

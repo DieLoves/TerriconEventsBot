@@ -103,7 +103,7 @@ class Settings(BaseSettings):
     )
     app_timezone: str = Field(default="Asia/Almaty", validation_alias="APP_TIMEZONE")
     sync_interval_hours: int = Field(
-        default=6, ge=1, le=24 * 7, validation_alias="SYNC_INTERVAL_HOURS"
+        default=2, ge=1, le=24 * 7, validation_alias="SYNC_INTERVAL_HOURS"
     )
     sync_max_retries: int = Field(default=3, ge=0, le=10, validation_alias="SYNC_MAX_RETRIES")
     source_fallback_alert_hours: int = Field(

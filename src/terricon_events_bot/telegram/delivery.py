@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import timedelta
 
 from aiogram import Bot
 from aiogram.exceptions import (
+    ClientDecodeError,
     TelegramAPIError,
     TelegramForbiddenError,
     TelegramNetworkError,
@@ -43,16 +45,28 @@ class AiogramTelegramGateway:
             if buttons
             else None
         )
-        try:
+        with telegram_send_errors():
             message = await self._bot.send_message(
                 chat_id=telegram_id,
                 text=text,
                 reply_markup=keyboard,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
-        except TelegramAPIError as error:
-            raise normalize_telegram_error(error) from error
         return message.message_id
+
+
+@contextmanager
+def telegram_send_errors() -> Iterator[None]:
+    try:
+        yield
+    except TelegramAPIError as error:
+        raise normalize_telegram_error(error) from error
+    except ClientDecodeError as error:
+        # A body that is not JSON is an error page of a proxy in front of Telegram. Valid
+        # JSON of an unknown shape may follow an accepted message, so it stays unexpected.
+        if isinstance(error.data, str):
+            raise TelegramSendError("telegram_transient", transient=True) from error
+        raise
 
 
 def normalize_telegram_error(error: TelegramAPIError) -> TelegramSendError:

@@ -67,6 +67,12 @@ class NotificationOutbox(Base):
     __table_args__ = (
         CheckConstraint("attempts >= 0", name="attempts_nonnegative"),
         Index(
+            "uq_notification_outbox_active_batch_key",
+            "batch_key",
+            unique=True,
+            postgresql_where=text("status IN ('pending', 'retry_wait', 'processing')"),
+        ),
+        Index(
             "ix_notification_outbox_pending_available",
             "available_at",
             postgresql_where=text("status IN ('pending', 'retry_wait')"),
@@ -89,7 +95,7 @@ class NotificationOutbox(Base):
         BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     batch_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
-    batch_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    batch_key: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[DeliveryStatus] = mapped_column(
         enum_type(DeliveryStatus, "delivery_status"),
         nullable=False,

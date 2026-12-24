@@ -264,6 +264,14 @@ class CatalogQuery:
                 conditions.append(Event.starts_at < self._day_start(today + timedelta(days=30)))
         else:
             conditions.append(Event.starts_at < today_start)
+            # Hidden before its start means cancelled: it never became a past event.
+            conditions.append(
+                or_(
+                    Event.state != EventState.HIDDEN,
+                    Event.hidden_at.is_(None),
+                    Event.hidden_at >= Event.starts_at,
+                )
+            )
             if filters.period is CatalogPeriod.DAYS_30:
                 conditions.append(Event.starts_at >= self._day_start(today - timedelta(days=30)))
             elif filters.period is CatalogPeriod.MONTHS_3:

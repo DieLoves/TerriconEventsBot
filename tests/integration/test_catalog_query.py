@@ -78,6 +78,7 @@ async def add_event(
     state: EventState = EventState.ACTIVE,
     only_kz: bool = False,
     event_type: str | None = None,
+    hidden_at: datetime | None = None,
 ) -> int:
     event = Event(
         source_id=source_id,
@@ -88,6 +89,7 @@ async def add_event(
         event_languages=list(languages),
         is_available=available,
         state=state,
+        hidden_at=hidden_at,
         revision=1,
         first_seen_at=NOW,
         last_seen_at=NOW,
@@ -154,6 +156,7 @@ async def test_catalog_combines_filters_boundaries_fallback_and_stable_sorting(
                 title="Archived hidden",
                 available=False,
                 state=EventState.HIDDEN,
+                hidden_at=local_day_start,
             )
             await add_event(
                 session,
@@ -363,3 +366,59 @@ async def test_switching_sections_parks_and_restores_each_state(
     assert restored == CatalogState(events_state.filters, page=1)
     back = await store.switch(user_id, CatalogScope.PROGRAMS)
     assert back == CatalogState(chosen.filters, page=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "event_type"),
+    [(CatalogScope.EVENTS, None), (CatalogScope.PROGRAMS, "course")],
+)
+async def test_archive_omits_events_cancelled_before_their_start(
+    catalog_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    scope: CatalogScope,
+    event_type: str | None,
+) -> None:
+    _, session_factory = catalog_database
+    starts_at = NOW - timedelta(days=3)
+    second = timedelta(seconds=1)
+    # Newest first, which is the order of the archive; the cancelled one sits in the middle.
+    cases = (
+        ("Took place", starts_at + 2 * second, EventState.ACTIVE, None),
+        ("Cancelled", starts_at + second, EventState.HIDDEN, starts_at),
+        ("Hidden at start", starts_at, EventState.HIDDEN, starts_at),
+        ("Hidden later", starts_at - second, EventState.HIDDEN, starts_at + timedelta(days=1)),
+        ("Hidden at unknown time", starts_at - 2 * second, EventState.HIDDEN, None),
+    )
+    ids = {}
+    async with session_factory() as session:
+        async with session.begin():
+            for source_id, (title, start, state, hidden_at) in enumerate(cases, start=30):
+                ids[title] = await add_event(
+                    session,
+                    source_id,
+                    start,
+                    title=title,
+                    event_type=event_type,
+                    available=state is EventState.ACTIVE,
+                    state=state,
+                    hidden_at=hidden_at,
+                )
+
+    query = CatalogQuery(session_factory, timezone=ALMATY, page_size=10)
+    archive = CatalogFilter.default(CatalogSection.ARCHIVE, scope)
+    result = await query.list(archive, Locale.RU, 1, now=NOW)
+
+    assert [item.title for item in result.items] == [
+        "Took place",
+        "Hidden at start",
+        "Hidden later",
+        "Hidden at unknown time",
+    ]
+    assert result.total == 4
+    assert await query.adjacent_ids(archive, ids["Took place"], now=NOW) == (
+        None,
+        ids["Hidden at start"],
+    )
+    # An old notification button opens a card only if some list still has the event.
+    assert await query.adjacent_ids(archive, ids["Cancelled"], now=NOW) is None
+    assert await query.locate(archive, ids["Cancelled"], now=NOW) is None

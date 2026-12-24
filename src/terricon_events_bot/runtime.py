@@ -32,6 +32,7 @@ from terricon_events_bot.infrastructure.database import create_engine, create_se
 from terricon_events_bot.infrastructure.logging import configure_logging
 from terricon_events_bot.telegram.alerts import AiogramAdminAlertGateway
 from terricon_events_bot.telegram.commands import publish_user_commands
+from terricon_events_bot.telegram.errors import register_error_handling
 
 _LOGGER = logging.getLogger(__name__)
 _HEARTBEAT_INTERVAL_SECONDS = 30
@@ -76,9 +77,6 @@ class RuntimeJobs:
 
     async def notifications(self) -> None:
         await self._guarded("notifications", self._deliver_notifications)
-
-    async def night_digest(self) -> None:
-        await self._guarded("night_digest", self._deliver_notifications)
 
     async def _deliver_notifications(self) -> tuple[object, object]:
         materialized = await self._foundation.outbox_service.materialize()
@@ -208,15 +206,6 @@ def build_scheduler(settings: Settings, jobs: RuntimeJobs) -> AsyncIOScheduler:
         **common,
     )
     scheduler.add_job(
-        jobs.night_digest,
-        "cron",
-        hour=settings.quiet_hours_end.hour,
-        minute=settings.quiet_hours_end.minute,
-        second=settings.quiet_hours_end.second,
-        id="night_digest",
-        **common,
-    )
-    scheduler.add_job(
         jobs.broadcasts,
         "interval",
         seconds=_QUEUE_INTERVAL_SECONDS,
@@ -251,6 +240,13 @@ def build_scheduler(settings: Settings, jobs: RuntimeJobs) -> AsyncIOScheduler:
     return scheduler
 
 
+def build_dispatcher(foundation: Foundation) -> Dispatcher:
+    dispatcher = Dispatcher()
+    register_error_handling(dispatcher, foundation.localizations)
+    dispatcher.include_router(foundation.telegram_router)
+    return dispatcher
+
+
 async def run_bot(settings: Settings, project_root: Path) -> None:
     foundation = build_foundation(settings, project_root)
     instance_id = os.environ.get("HOSTNAME") or str(uuid4())
@@ -264,8 +260,7 @@ async def run_bot(settings: Settings, project_root: Path) -> None:
     runtime_alerts = RuntimeFailureAlertService(alert_gateway)
     scheduler: AsyncIOScheduler | None = None
     jobs: RuntimeJobs | None = None
-    dispatcher = Dispatcher()
-    dispatcher.include_router(foundation.telegram_router)
+    dispatcher = build_dispatcher(foundation)
     try:
         await operations.preflight()
         await foundation.user_service.reconcile_access()

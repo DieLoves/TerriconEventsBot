@@ -266,7 +266,7 @@ def _theme_records(payload: Any) -> list[Any] | None:
 def _stage_records(payload: Any) -> list[Any] | None:
     if not isinstance(payload, dict):
         return None
-    groups = [payload[group] for group in _STAGE_GROUPS if group in payload]
-    if not groups or not all(isinstance(group, list) for group in groups):
+    # A response without one of the groups is incomplete, not an empty group.
+    if not all(isinstance(payload.get(group), list) for group in _STAGE_GROUPS):
         return None
-    return [record for group in groups for record in group]
+    return [record for group in _STAGE_GROUPS for record in payload[group]]

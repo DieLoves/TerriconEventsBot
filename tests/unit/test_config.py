@@ -32,6 +32,7 @@ def test_settings_parse_ids_defaults_and_aliases() -> None:
     assert settings.access_mode is AccessMode.ALLOWLIST
     assert settings.quiet_hours_start == time(22)
     assert settings.events_page_size == 5
+    assert settings.sync_interval_hours == 2
     assert settings.groq_input_price_per_million_usd == Decimal("0")
     assert settings.groq_output_price_per_million_usd == Decimal("0")
     assert settings.groq_timeout_seconds == 30

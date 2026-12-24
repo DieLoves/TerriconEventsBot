@@ -123,6 +123,8 @@ class BroadcastDelivery(Base):
         default=DeliveryStatus.PENDING,
         server_default="pending",
     )
+    # Set by the first claim; every part and retry of the delivery uses this language.
+    locale: Mapped[Locale | None] = mapped_column(enum_type(Locale, "locale"))
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

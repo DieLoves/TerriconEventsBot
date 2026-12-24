@@ -111,6 +111,7 @@ async def test_start_and_locale_callback_flow_through_router_middleware(tmp_path
         cast(Any, Mock()),
         cast(Any, Mock()),
         cast(UserService, users),
+        admin_chat_id=-100500,
     )
     root = Router(name="application-test")
     root.include_router(build_admin_router(admin_controller, middleware))

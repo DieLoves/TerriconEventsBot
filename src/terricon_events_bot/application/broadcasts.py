@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -10,7 +11,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
-from terricon_events_bot.application.delivery import TelegramSendError
+from terricon_events_bot.application.delivery import (
+    UNEXPECTED_ERROR,
+    UNEXPECTED_ERROR_DELAY,
+    TelegramSendError,
+)
 from terricon_events_bot.domain.enums import (
     BroadcastAudience,
     BroadcastStatus,
@@ -26,6 +31,7 @@ from terricon_events_bot.infrastructure.models import (
     User,
 )
 
+_LOGGER = logging.getLogger(__name__)
 _TEXT_CHUNK_LIMIT = 4000
 _BODY_LIMIT = 16000
 _FILE_ID_LIMIT = 255
@@ -386,9 +392,34 @@ class BroadcastWorker:
             raise ValueError("Broadcast batch limit must be positive")
         ids = await self._claim(limit)
         counts: defaultdict[str, int] = defaultdict(int)
+        errors: list[Exception] = []
         for delivery_id in ids:
-            counts[await self._deliver(delivery_id)] += 1
-        await self._send_completed_reports()
+            # The other recipients must not wait for their lease because of this one.
+            try:
+                outcome = await self._deliver(delivery_id)
+            except Exception as error:
+                errors.append(error)
+                try:
+                    await self._record_unexpected_error(delivery_id)
+                except Exception as record_error:
+                    # The delivery is claimed again when its lease ends.
+                    _LOGGER.error(
+                        "Broadcast failure could not be stored",
+                        extra={"error_code": type(record_error).__name__},
+                    )
+            else:
+                counts[outcome] += 1
+        try:
+            await self._send_completed_reports()
+        except Exception as error:
+            errors.append(error)
+        if errors:
+            for other in errors[1:]:
+                _LOGGER.error(
+                    "Another broadcast step failed in the same run",
+                    extra={"error_code": type(other).__name__},
+                )
+            raise errors[0]
         return BroadcastBatchResult(
             len(ids),
             counts["sent"],
@@ -402,40 +433,41 @@ class BroadcastWorker:
         stale = now - self._lease
         async with self._session_factory() as session:
             async with session.begin():
-                rows = list(
-                    (
-                        await session.scalars(
-                            select(BroadcastDelivery)
-                            .join(Broadcast, Broadcast.id == BroadcastDelivery.broadcast_id)
-                            .where(
-                                Broadcast.status.in_(
-                                    (BroadcastStatus.READY, BroadcastStatus.RUNNING)
-                                ),
-                                or_(
-                                    and_(
-                                        BroadcastDelivery.status.in_(
-                                            (DeliveryStatus.PENDING, DeliveryStatus.RETRY_WAIT)
-                                        ),
-                                        or_(
-                                            BroadcastDelivery.next_attempt_at.is_(None),
-                                            BroadcastDelivery.next_attempt_at <= now,
-                                        ),
+                claimed = (
+                    await session.execute(
+                        select(BroadcastDelivery, Broadcast.audience, User.locale)
+                        .join(Broadcast, Broadcast.id == BroadcastDelivery.broadcast_id)
+                        .join(User, User.id == BroadcastDelivery.user_id)
+                        .where(
+                            Broadcast.status.in_((BroadcastStatus.READY, BroadcastStatus.RUNNING)),
+                            or_(
+                                and_(
+                                    BroadcastDelivery.status.in_(
+                                        (DeliveryStatus.PENDING, DeliveryStatus.RETRY_WAIT)
                                     ),
-                                    and_(
-                                        BroadcastDelivery.status == DeliveryStatus.PROCESSING,
-                                        or_(
-                                            BroadcastDelivery.locked_at.is_(None),
-                                            BroadcastDelivery.locked_at <= stale,
-                                        ),
+                                    or_(
+                                        BroadcastDelivery.next_attempt_at.is_(None),
+                                        BroadcastDelivery.next_attempt_at <= now,
                                     ),
                                 ),
-                            )
-                            .order_by(BroadcastDelivery.id)
-                            .limit(limit)
-                            .with_for_update(of=BroadcastDelivery, skip_locked=True)
+                                and_(
+                                    BroadcastDelivery.status == DeliveryStatus.PROCESSING,
+                                    or_(
+                                        BroadcastDelivery.locked_at.is_(None),
+                                        BroadcastDelivery.locked_at <= stale,
+                                    ),
+                                ),
+                            ),
                         )
-                    ).all()
-                )
+                        .order_by(BroadcastDelivery.id)
+                        .limit(limit)
+                        .with_for_update(of=BroadcastDelivery, skip_locked=True)
+                    )
+                ).all()
+                rows = [delivery for delivery, _, _ in claimed]
+                for delivery, audience, user_locale in claimed:
+                    if delivery.locale is None:
+                        delivery.locale = self._delivery_locale(audience, user_locale)
                 broadcast_ids = {row.broadcast_id for row in rows}
                 for row in rows:
                     row.status = DeliveryStatus.PROCESSING
@@ -451,6 +483,15 @@ class BroadcastWorker:
                         .values(status=BroadcastStatus.RUNNING, started_at=now)
                     )
                 return tuple(row.id for row in rows)
+
+    @staticmethod
+    def _delivery_locale(audience: BroadcastAudience, user_locale: Locale) -> Locale:
+        # A single-language broadcast has no other text, even if the recipient has switched.
+        if audience is BroadcastAudience.RU:
+            return Locale.RU
+        if audience is BroadcastAudience.KZ:
+            return Locale.KZ
+        return user_locale
 
     async def _deliver(self, delivery_id: int) -> str:
         async with self._session_factory() as session:
@@ -470,17 +511,10 @@ class BroadcastWorker:
             if not user.is_active or not user.access_granted:
                 await self._block(delivery_id, user.id, "inactive_user")
                 return "blocked"
-            body_locale = (
-                user.locale
-                if broadcast.audience is BroadcastAudience.BOTH
-                else Locale.RU
-                if broadcast.audience is BroadcastAudience.RU
-                else Locale.KZ
-            )
             body = await session.scalar(
                 select(BroadcastLocalization.body).where(
                     BroadcastLocalization.broadcast_id == broadcast.id,
-                    BroadcastLocalization.locale == body_locale,
+                    BroadcastLocalization.locale == delivery.locale,
                 )
             )
             if body is None:
@@ -552,6 +586,21 @@ class BroadcastWorker:
                 delivery.next_attempt_at = now + max(backoff, error.retry_after or timedelta())
                 delivery.locked_at = None
                 delivery.last_error_code = error.code
+                await self._refresh_broadcast(session, delivery.broadcast_id, now)
+
+    async def _record_unexpected_error(self, delivery_id: int) -> None:
+        """Allow one more attempt after an unexpected error, like DeliveryWorker."""
+        now = self._now()
+        async with self._session_factory() as session:
+            async with session.begin():
+                delivery = await session.get(BroadcastDelivery, delivery_id, with_for_update=True)
+                if delivery is None or delivery.status is not DeliveryStatus.PROCESSING:
+                    return
+                repeated = delivery.last_error_code == UNEXPECTED_ERROR
+                delivery.status = DeliveryStatus.FAILED if repeated else DeliveryStatus.RETRY_WAIT
+                delivery.next_attempt_at = None if repeated else now + UNEXPECTED_ERROR_DELAY
+                delivery.locked_at = None
+                delivery.last_error_code = UNEXPECTED_ERROR
                 await self._refresh_broadcast(session, delivery.broadcast_id, now)
 
     async def _fail(self, delivery_id: int, code: str) -> None:

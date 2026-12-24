@@ -11,7 +11,7 @@ from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from terricon_events_bot.application.sync import SyncResult, SyncService
+from terricon_events_bot.application.sync import MASS_MISSING_ALERT, SyncResult, SyncService
 from terricon_events_bot.domain.enums import ClassificationStatus, DeliveryStatus, SyncTrigger
 from terricon_events_bot.infrastructure.models import (
     AdminAlert,
@@ -23,8 +23,16 @@ from terricon_events_bot.infrastructure.models import (
 
 T = TypeVar("T")
 APP_HEARTBEAT_NAME = "terricon-events-bot"
-SCHEMA_REVISION = "0013_default_subscriptions"
+SCHEMA_REVISION = "0018_hidden_at"
 _PROLONGED_QUEUE_AGE = timedelta(hours=1)
+_ALERT_HINTS = {
+    MASS_MISSING_ALERT: (
+        "Эти события разом исчезли из ответа сайта. "
+        "Они остаются в каталоге, отмены не отправляются.\n"
+        "Если события действительно удалены с сайта, отправьте:\n"
+        "/confirm_missing {code}"
+    ),
+}
 _OPERATIONAL_ALERT_KINDS = frozenset(
     {
         "gpt_prolonged_failure",
@@ -367,6 +375,9 @@ class AdminAlertService:
                 text_value = f"{text_value}\nПричина: {error_code}"[:4096]
             if isinstance(affected, int) and not isinstance(affected, bool):
                 text_value = f"{text_value}\nЗатронуто: {affected}"[:4096]
+            hint = _ALERT_HINTS.get(alert.kind)
+            if hint is not None:
+                text_value = f"{text_value}\n{hint.format(code=alert.details.get('code'))}"[:4096]
         await self._gateway.send_alert(text_value)
         now = self._now()
         async with self._session_factory() as session:
