@@ -15,7 +15,7 @@ from aiogram.exceptions import (
 )
 from aiogram.methods import SendMessage
 
-from terricon_events_bot.application.delivery import EventButton, TelegramSendError
+from terricon_events_bot.application.notifications import EventButton, TelegramSendError
 from terricon_events_bot.telegram.broadcasts import AiogramBroadcastGateway
 from terricon_events_bot.telegram.delivery import AiogramTelegramGateway
 

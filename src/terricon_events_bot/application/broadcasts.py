@@ -3,18 +3,25 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Protocol
 
-from sqlalchemy import and_, func, literal, or_, select, update
+from sqlalchemy import and_, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
-from terricon_events_bot.application.delivery import (
+from terricon_events_bot.application.clock import Clock, SystemClock, as_utc
+from terricon_events_bot.application.notifications import (
     UNEXPECTED_ERROR,
     UNEXPECTED_ERROR_DELAY,
     TelegramSendError,
+    retry_delay,
+)
+from terricon_events_bot.application.recipients import (
+    broadcast_delivery_counts,
+    disable_recipient,
+    refresh_broadcast,
 )
 from terricon_events_bot.domain.enums import (
     BroadcastAudience,
@@ -26,25 +33,16 @@ from terricon_events_bot.infrastructure.models import (
     Broadcast,
     BroadcastDelivery,
     BroadcastLocalization,
-    NotificationDelivery,
-    NotificationOutbox,
+    FsmState,
     User,
 )
 
 _LOGGER = logging.getLogger(__name__)
+_DRAFT_SCOPE = "broadcast_draft"
 _TEXT_CHUNK_LIMIT = 4000
 _BODY_LIMIT = 16000
 _FILE_ID_LIMIT = 255
 _LEASE = timedelta(minutes=5)
-
-
-class Clock(Protocol):
-    def now(self) -> datetime: ...
-
-
-class SystemClock:
-    def now(self) -> datetime:
-        return datetime.now(UTC)
 
 
 class BroadcastGateway(Protocol):
@@ -127,8 +125,9 @@ class BroadcastService:
         self._clock = clock or SystemClock()
 
     async def create_draft(
-        self, admin_telegram_id: int, audience: BroadcastAudience
+        self, admin_telegram_id: int, audience: BroadcastAudience, *, chat_id: int
     ) -> BroadcastDraft:
+        """Start a draft that takes the texts and the photo from the messages in ``chat_id``."""
         now = self._now()
         async with self._session_factory() as session:
             async with session.begin():
@@ -149,6 +148,7 @@ class BroadcastService:
                 )
                 session.add(broadcast)
                 await session.flush()
+                await self._bind_draft(session, broadcast.id, admin_telegram_id, chat_id)
                 return BroadcastDraft(
                     broadcast.id,
                     admin_telegram_id,
@@ -208,6 +208,22 @@ class BroadcastService:
             )
             return await self._draft_view(session, broadcast) if broadcast is not None else None
 
+    async def pending_draft(self, admin_telegram_id: int, chat_id: int) -> BroadcastDraft | None:
+        """Draft that is waiting for a message of the admin in this chat."""
+        async with self._session_factory() as session:
+            broadcast = await session.scalar(
+                select(Broadcast)
+                .join(User, User.telegram_id == Broadcast.created_by_telegram_id)
+                .join(FsmState, and_(FsmState.user_id == User.id, FsmState.scope == _DRAFT_SCOPE))
+                .where(
+                    Broadcast.created_by_telegram_id == admin_telegram_id,
+                    Broadcast.status == BroadcastStatus.DRAFT,
+                    FsmState.data["broadcast_id"].as_integer() == Broadcast.id,
+                    FsmState.data["chat_id"].as_string() == str(chat_id),
+                )
+            )
+            return await self._draft_view(session, broadcast) if broadcast is not None else None
+
     async def confirm(self, broadcast_id: int) -> BroadcastReport:
         now = self._now()
         async with self._session_factory() as session:
@@ -248,6 +264,7 @@ class BroadcastService:
                 broadcast.status = BroadcastStatus.READY if total else BroadcastStatus.COMPLETED
                 if not total:
                     broadcast.completed_at = now
+                await self._unbind_draft(session, broadcast_id)
                 return BroadcastReport(
                     broadcast_id,
                     broadcast.status,
@@ -263,15 +280,41 @@ class BroadcastService:
             async with session.begin():
                 broadcast = await self._draft_for_update(session, broadcast_id)
                 broadcast.status = BroadcastStatus.CANCELLED
+                await self._unbind_draft(session, broadcast_id)
 
     async def report(self, broadcast_id: int) -> BroadcastReport | None:
         async with self._session_factory() as session:
             broadcast = await session.get(Broadcast, broadcast_id)
             if broadcast is None:
                 return None
-            counts = await self._delivery_counts(session, broadcast_id)
+            counts = await broadcast_delivery_counts(session, broadcast_id)
             transient = await self._transient_count(session, broadcast_id)
             return self._report(broadcast, counts, transient)
+
+    async def _bind_draft(
+        self, session: AsyncSession, broadcast_id: int, admin_telegram_id: int, chat_id: int
+    ) -> None:
+        state = {"state": "draft", "data": {"broadcast_id": broadcast_id, "chat_id": chat_id}}
+        user_id = await session.scalar(select(User.id).where(User.telegram_id == admin_telegram_id))
+        if user_id is None:
+            return
+        await session.execute(
+            pg_insert(FsmState)
+            .values(user_id=user_id, scope=_DRAFT_SCOPE, **state)
+            .on_conflict_do_update(
+                index_elements=[FsmState.user_id, FsmState.scope],
+                set_={**state, "updated_at": self._now()},
+            )
+        )
+
+    @staticmethod
+    async def _unbind_draft(session: AsyncSession, broadcast_id: int) -> None:
+        await session.execute(
+            delete(FsmState).where(
+                FsmState.scope == _DRAFT_SCOPE,
+                FsmState.data["broadcast_id"].as_integer() == broadcast_id,
+            )
+        )
 
     async def _draft_for_update(self, session: AsyncSession, broadcast_id: int) -> Broadcast:
         broadcast = await session.get(Broadcast, broadcast_id, with_for_update=True)
@@ -324,23 +367,7 @@ class BroadcastService:
         return normalized
 
     def _now(self) -> datetime:
-        now = self._clock.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("Broadcast clock must return a timezone-aware datetime")
-        return now.astimezone(UTC)
-
-    @staticmethod
-    async def _delivery_counts(
-        session: AsyncSession, broadcast_id: int
-    ) -> dict[DeliveryStatus, int]:
-        rows = (
-            await session.execute(
-                select(BroadcastDelivery.status, func.count())
-                .where(BroadcastDelivery.broadcast_id == broadcast_id)
-                .group_by(BroadcastDelivery.status)
-            )
-        ).all()
-        return {status: count for status, count in rows}
+        return as_utc(self._clock.now(), "Broadcast")
 
     @staticmethod
     async def _transient_count(session: AsyncSession, broadcast_id: int) -> int:
@@ -386,6 +413,8 @@ class BroadcastWorker:
         self._gateway = gateway
         self._clock = clock or SystemClock()
         self._lease = lease
+        # Reports whose last attempt ended with an unexpected error.
+        self._doubtful_reports: set[int] = set()
 
     async def run_batch(self, *, limit: int = 20) -> BroadcastBatchResult:
         if limit <= 0:
@@ -572,7 +601,7 @@ class BroadcastWorker:
                 delivery.locked_at = None
                 delivery.next_attempt_at = None
                 delivery.last_error_code = None
-                await self._refresh_broadcast(session, delivery.broadcast_id, now)
+                await refresh_broadcast(session, delivery.broadcast_id, now)
 
     async def _retry(self, delivery_id: int, error: TelegramSendError) -> None:
         now = self._now()
@@ -581,12 +610,11 @@ class BroadcastWorker:
                 delivery = await session.get(BroadcastDelivery, delivery_id, with_for_update=True)
                 if delivery is None:
                     return
-                backoff = timedelta(seconds=min(30 * (2 ** min(delivery.attempts - 1, 7)), 3600))
                 delivery.status = DeliveryStatus.RETRY_WAIT
-                delivery.next_attempt_at = now + max(backoff, error.retry_after or timedelta())
+                delivery.next_attempt_at = now + retry_delay(delivery.attempts, error)
                 delivery.locked_at = None
                 delivery.last_error_code = error.code
-                await self._refresh_broadcast(session, delivery.broadcast_id, now)
+                await refresh_broadcast(session, delivery.broadcast_id, now)
 
     async def _record_unexpected_error(self, delivery_id: int) -> None:
         """Allow one more attempt after an unexpected error, like DeliveryWorker."""
@@ -601,7 +629,7 @@ class BroadcastWorker:
                 delivery.next_attempt_at = None if repeated else now + UNEXPECTED_ERROR_DELAY
                 delivery.locked_at = None
                 delivery.last_error_code = UNEXPECTED_ERROR
-                await self._refresh_broadcast(session, delivery.broadcast_id, now)
+                await refresh_broadcast(session, delivery.broadcast_id, now)
 
     async def _fail(self, delivery_id: int, code: str) -> None:
         now = self._now()
@@ -613,7 +641,7 @@ class BroadcastWorker:
                 delivery.status = DeliveryStatus.FAILED
                 delivery.locked_at = None
                 delivery.last_error_code = code[:128]
-                await self._refresh_broadcast(session, delivery.broadcast_id, now)
+                await refresh_broadcast(session, delivery.broadcast_id, now)
 
     async def _block(self, delivery_id: int, user_id: int, code: str) -> None:
         now = self._now()
@@ -622,77 +650,7 @@ class BroadcastWorker:
                 delivery = await session.get(BroadcastDelivery, delivery_id, with_for_update=True)
                 if delivery is None:
                     return
-                broadcast_ids = set(
-                    (
-                        await session.scalars(
-                            select(BroadcastDelivery.broadcast_id).where(
-                                BroadcastDelivery.user_id == user_id,
-                                BroadcastDelivery.status.in_(
-                                    (
-                                        DeliveryStatus.PENDING,
-                                        DeliveryStatus.PROCESSING,
-                                        DeliveryStatus.RETRY_WAIT,
-                                    )
-                                ),
-                            )
-                        )
-                    ).all()
-                )
-                await session.execute(
-                    update(BroadcastDelivery)
-                    .where(
-                        BroadcastDelivery.user_id == user_id,
-                        BroadcastDelivery.status.in_(
-                            (
-                                DeliveryStatus.PENDING,
-                                DeliveryStatus.PROCESSING,
-                                DeliveryStatus.RETRY_WAIT,
-                            )
-                        ),
-                    )
-                    .values(
-                        status=DeliveryStatus.BLOCKED,
-                        locked_at=None,
-                        last_error_code=code[:128],
-                    )
-                )
-                await session.execute(
-                    update(User).where(User.id == user_id).values(is_active=False)
-                )
-                await session.execute(
-                    update(NotificationOutbox)
-                    .where(
-                        NotificationOutbox.user_id == user_id,
-                        NotificationOutbox.status.in_(
-                            (
-                                DeliveryStatus.PENDING,
-                                DeliveryStatus.PROCESSING,
-                                DeliveryStatus.RETRY_WAIT,
-                            )
-                        ),
-                    )
-                    .values(
-                        status=DeliveryStatus.BLOCKED,
-                        locked_at=None,
-                        last_error_code=code[:128],
-                    )
-                )
-                await session.execute(
-                    update(NotificationDelivery)
-                    .where(
-                        NotificationDelivery.user_id == user_id,
-                        NotificationDelivery.status.in_(
-                            (
-                                DeliveryStatus.PENDING,
-                                DeliveryStatus.PROCESSING,
-                                DeliveryStatus.RETRY_WAIT,
-                            )
-                        ),
-                    )
-                    .values(status=DeliveryStatus.BLOCKED, last_error_code=code[:128])
-                )
-                for broadcast_id in sorted(broadcast_ids):
-                    await self._refresh_broadcast(session, broadcast_id, now)
+                await disable_recipient(session, user_id, code, now)
 
     async def _send_completed_reports(self) -> None:
         claims = await self._claim_completed_reports()
@@ -743,7 +701,7 @@ class BroadcastWorker:
             )
             if broadcast is None:
                 return
-            counts = await BroadcastService._delivery_counts(session, broadcast_id)
+            counts = await broadcast_delivery_counts(session, broadcast_id)
             transient = await BroadcastService._transient_count(session, broadcast_id)
             report = BroadcastService._report(broadcast, counts, transient)
             admin_telegram_id = broadcast.created_by_telegram_id
@@ -754,7 +712,22 @@ class BroadcastWorker:
                 f"бот заблокирован: {report.blocked}."
             )
 
-        await self._gateway.send_report(admin_telegram_id, text_value)
+        try:
+            await self._gateway.send_report(admin_telegram_id, text_value)
+        except TelegramSendError:
+            self._doubtful_reports.discard(broadcast_id)
+            raise
+        except Exception:
+            # The admin may have received the report, so like a delivery it gets one more
+            # attempt, not an endless series of copies.
+            if broadcast_id in self._doubtful_reports:
+                await self._close_report(broadcast_id, claimed_at)
+            else:
+                self._doubtful_reports.add(broadcast_id)
+            raise
+        await self._close_report(broadcast_id, claimed_at)
+
+    async def _close_report(self, broadcast_id: int, claimed_at: datetime) -> None:
         sent_at = self._now()
         async with self._session_factory() as session:
             async with session.begin():
@@ -768,33 +741,7 @@ class BroadcastWorker:
                     )
                     .values(report_sent_at=sent_at, report_locked_at=None)
                 )
-
-    async def _refresh_broadcast(
-        self, session: AsyncSession, broadcast_id: int, now: datetime
-    ) -> None:
-        broadcast = await session.get(Broadcast, broadcast_id, with_for_update=True)
-        if broadcast is None:
-            return
-        await session.flush()
-        counts = await BroadcastService._delivery_counts(session, broadcast_id)
-        broadcast.sent_count = counts.get(DeliveryStatus.SENT, 0)
-        broadcast.failed_count = counts.get(DeliveryStatus.FAILED, 0) + counts.get(
-            DeliveryStatus.BLOCKED, 0
-        )
-        unfinished = sum(
-            counts.get(status, 0)
-            for status in (
-                DeliveryStatus.PENDING,
-                DeliveryStatus.PROCESSING,
-                DeliveryStatus.RETRY_WAIT,
-            )
-        )
-        if unfinished == 0:
-            broadcast.status = BroadcastStatus.COMPLETED
-            broadcast.completed_at = now
+        self._doubtful_reports.discard(broadcast_id)
 
     def _now(self) -> datetime:
-        now = self._clock.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("Broadcast clock must return a timezone-aware datetime")
-        return now.astimezone(UTC)
+        return as_utc(self._clock.now(), "Broadcast")

@@ -17,8 +17,8 @@ from terricon_events_bot.application.broadcasts import (
     BroadcastService,
     BroadcastStateError,
 )
-from terricon_events_bot.application.delivery import TelegramSendError
 from terricon_events_bot.application.feedback import FeedbackService, FeedbackTicketView
+from terricon_events_bot.application.notifications import TelegramSendError
 from terricon_events_bot.application.operations import (
     JobAlreadyRunningError,
     SyncRunner,
@@ -327,13 +327,15 @@ class AdminTelegramController:
     ) -> None:
         if not await self._require_callback_admin(callback, is_admin):
             return
+        if callback.message is None:  # refused above
+            return
         draft = await self._broadcasts.create_draft(
             current_user.telegram_id,
             callback_data.audience,
+            chat_id=callback.message.chat.id,
         )
         await callback.answer()
-        if callback.message is not None:
-            await callback.message.answer(self._body_prompt(draft))
+        await callback.message.answer(self._body_prompt(draft))
 
     async def broadcast_action(
         self,
@@ -418,7 +420,7 @@ class AdminTelegramController:
             await message.answer(f"Ответ по обращению #{ticket_id} доставлен.")
             return
 
-        draft = await self._broadcasts.active_draft(current_user.telegram_id)
+        draft = await self._broadcasts.pending_draft(current_user.telegram_id, message.chat.id)
         if draft is None:
             raise SkipHandler
         missing = self._missing_locales(draft)

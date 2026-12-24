@@ -92,10 +92,6 @@ class TerriconClient:
         self._max_response_bytes = max_response_bytes
         self._max_retry_delay_seconds = max_retry_delay_seconds
 
-    async def fetch(self, locale: Locale, theme: SourceTheme) -> list[SourceEvent]:
-        payload = await self.fetch_detailed(locale, theme)
-        return list(payload.events)
-
     async def fetch_detailed(self, locale: Locale, theme: SourceTheme) -> EndpointPayload:
         raw_records, attempts = await self._fetch_records(
             self._base_url, {"lang": locale.value, "theme": theme.value}, _theme_records

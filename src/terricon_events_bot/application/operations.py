@@ -4,13 +4,14 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Protocol, TypeVar
 
 from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from terricon_events_bot.application.clock import Clock, SystemClock, as_utc
 from terricon_events_bot.application.sync import MASS_MISSING_ALERT, SyncResult, SyncService
 from terricon_events_bot.domain.enums import ClassificationStatus, DeliveryStatus, SyncTrigger
 from terricon_events_bot.infrastructure.models import (
@@ -40,15 +41,6 @@ _OPERATIONAL_ALERT_KINDS = frozenset(
         "broadcast_prolonged_failure",
     }
 )
-
-
-class Clock(Protocol):
-    def now(self) -> datetime: ...
-
-
-class SystemClock:
-    def now(self) -> datetime:
-        return datetime.now(UTC)
 
 
 class AdminAlertGateway(Protocol):
@@ -203,10 +195,7 @@ class OperationsService:
         )
 
     def _now(self) -> datetime:
-        now = self._clock.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("Operations clock must return a timezone-aware datetime")
-        return now.astimezone(UTC)
+        return as_utc(self._clock.now(), "Operations")
 
 
 @dataclass(slots=True)
@@ -261,10 +250,7 @@ class RuntimeFailureAlertService:
         }
 
     def _now(self) -> datetime:
-        now = self._clock.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("Runtime alert clock must return a timezone-aware datetime")
-        return now.astimezone(UTC)
+        return as_utc(self._clock.now(), "Runtime alert")
 
 
 class AdminAlertService:
@@ -458,7 +444,4 @@ class AdminAlertService:
         return groups
 
     def _now(self) -> datetime:
-        now = self._clock.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("Admin alert clock must return a timezone-aware datetime")
-        return now.astimezone(UTC)
+        return as_utc(self._clock.now(), "Admin alert")

@@ -24,7 +24,7 @@ from terricon_events_bot.application.classification import (
     AIPricing,
     ClassificationWorker,
 )
-from terricon_events_bot.application.sync import SyncService
+from terricon_events_bot.application.sync import SyncResult, SyncService
 from terricon_events_bot.domain.ai import (
     AIAdapterError,
     AIUsageData,
@@ -68,10 +68,11 @@ USAGE = AIUsageData(input_tokens=120, output_tokens=8)
 class StageSource:
     def __init__(self) -> None:
         self.titles: dict[Locale, str] = {}
+        self.link: str | None = None
 
     async def fetch_stage(self, locale: Locale) -> EndpointPayload:
         title = self.titles.get(locale)
-        events = () if title is None else (source_event(locale, title),)
+        events = () if title is None else (source_event(locale, title, self.link),)
         return EndpointPayload(
             events=events,
             observed_source_ids=frozenset(item.source_id for item in events),
@@ -111,16 +112,23 @@ class FakeAI:
 
 
 class PausedStatement:
-    """Stops the engine once, right before the first statement with one of the fragments."""
+    """Stops the engine once, right before a statement with one of the fragments.
 
-    def __init__(self, engine: AsyncEngine, *fragments: str) -> None:
+    It is the first such statement after ``skip`` others.
+    """
+
+    def __init__(self, engine: AsyncEngine, *fragments: str, skip: int = 0) -> None:
         self._fragments = fragments
+        self._skip = skip
         self.reached = asyncio.Event()
         self.resume = asyncio.Event()
         sqlalchemy_event.listen(engine.sync_engine, "before_cursor_execute", self._before)
 
     def _before(self, _connection: Any, _cursor: Any, statement: str, *_: Any) -> None:
         if not self.reached.is_set() and any(part in statement for part in self._fragments):
+            if self._skip:
+                self._skip -= 1
+                return
             self.reached.set()
             await_only(self.resume.wait())
 
@@ -152,7 +160,7 @@ async def engines(migrated_database_url: str) -> AsyncIterator[tuple[AsyncEngine
         await second.dispose()
 
 
-def source_event(locale: Locale, title: str) -> SourceEvent:
+def source_event(locale: Locale, title: str, link: str | None) -> SourceEvent:
     return SourceEvent(
         source_id=101,
         source_theme=SourceTheme.IT,
@@ -169,8 +177,8 @@ def source_event(locale: Locale, title: str) -> SourceEvent:
             description=None,
             audience=None,
             speaker=None,
-            details_url=None,
-            content_hash=title.encode().hex().ljust(64, "0")[:64],
+            details_url=link,
+            content_hash=f"{title}{link or ''}".encode().hex().ljust(64, "0")[-64:],
         ),
     )
 
@@ -298,6 +306,32 @@ async def test_sync_brings_the_official_locale_while_its_translation_is_being_sa
     assert classification.status is ClassificationStatus.PENDING
 
 
+async def test_translation_saved_right_after_a_sync_takes_the_new_link(
+    engines: tuple[AsyncEngine, AsyncEngine],
+) -> None:
+    sync_engine, worker_engine = engines
+    source = await seed(sync_engine, {Locale.RU: "title"})
+    source.link = "https://terricon.example/new"
+    # The first usage row belongs to the classification, the second to the translation.
+    pause = PausedStatement(worker_engine, "INSERT INTO openai_usage", skip=1)
+
+    _, synced = await overlap(
+        pause,
+        classification_worker(worker_engine, FakeAI()).run_batch(limit=1),
+        sync_service(sync_engine, source).run(SyncTrigger.SCHEDULED),
+        sync_engine,
+    )
+
+    assert synced.status is SyncRunStatus.SUCCEEDED and synced.updated_events == 1
+    factory = create_session_factory(sync_engine)
+    event, _ = await stored_classification(factory)
+    async with factory() as session:
+        translated = await session.get(EventLocalization, (event.id, Locale.KZ))
+    assert translated is not None
+    assert translated.translation_source is TranslationSource.MACHINE
+    assert translated.details_url == "https://terricon.example/new"
+
+
 async def test_manual_reclassify_while_the_classification_is_being_saved(
     engines: tuple[AsyncEngine, AsyncEngine],
 ) -> None:
@@ -318,6 +352,71 @@ async def test_manual_reclassify_while_the_classification_is_being_saved(
     _, classification = await stored_classification(factory)
     assert classification.status is ClassificationStatus.PENDING
     assert classification.result_metadata["manual_reclassify"] is True
+
+
+async def test_classification_waits_for_a_sync_that_requeues_the_event(
+    engines: tuple[AsyncEngine, AsyncEngine],
+) -> None:
+    sync_engine, worker_engine = engines
+    source = await seed(sync_engine, {Locale.RU: "old", Locale.KZ: "old kz"})
+    source.titles = {Locale.RU: "new", Locale.KZ: "new kz"}
+    # The sync has read the texts and holds the event_classifications row here.
+    sync_pause = PausedStatement(sync_engine, "UPDATE event_classifications")
+    waited = False
+
+    class SyncDuringTheCall(FakeAI):
+        """The sync reaches its pause between the claim and the saving of the result."""
+
+        async def classify_event(self, value: ClassificationInput) -> ClassificationResult:
+            nonlocal sync_task
+            sync_task = group.create_task(
+                sync_service(sync_engine, source).run(SyncTrigger.SCHEDULED)
+            )
+            await sync_pause.reached.wait()
+            return await super().classify_event(value)
+
+    sync_task: asyncio.Task[SyncResult] | None = None
+    observer = create_async_engine(worker_engine.url)
+    try:
+        async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+            worker_task = group.create_task(
+                classification_worker(worker_engine, SyncDuringTheCall()).run_batch(limit=1)
+            )
+            while not worker_task.done() and not waited:
+                waited = await has_lock_wait(observer)
+                await asyncio.sleep(0.01)
+            sync_pause.resume.set()
+    finally:
+        await observer.dispose()
+
+    assert waited
+    assert sync_task is not None and sync_task.result().updated_events == 1
+    batch = worker_task.result()
+    assert batch.claimed == batch.stale == 1
+    event, classification = await stored_classification(create_session_factory(sync_engine))
+    assert classification.semantic_hash == event.semantic_hash
+    assert classification.status is ClassificationStatus.PENDING
+
+
+async def test_reclassify_does_not_block_rows_that_reference_the_event(
+    engines: tuple[AsyncEngine, AsyncEngine],
+) -> None:
+    admin_engine, other_engine = engines
+    await seed(admin_engine, {Locale.RU: "title", Locale.KZ: "title kz"})
+    factory = create_session_factory(admin_engine)
+    event, _ = await stored_classification(factory)
+    # The command holds the event here and has not reached event_classifications yet.
+    pause = PausedStatement(admin_engine, "FROM event_classifications")
+
+    async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+        command = group.create_task(AdminService(factory).reclassify(event.id))
+        await pause.reached.wait()
+        # Fails with lock_timeout if the foreign key check has to wait for the command.
+        async with create_session_factory(other_engine)() as session, session.begin():
+            session.add(EventCategory(event_id=event.id, category=CategorySlug.OTHER))
+        pause.resume.set()
+
+    assert command.exception() is None
 
 
 async def test_event_deletion_while_the_classification_is_being_saved(

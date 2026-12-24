@@ -482,6 +482,31 @@ async def test_missing_locale_is_machine_translated_with_separate_usage(
 
 
 @pytest.mark.asyncio
+async def test_translation_is_kept_with_the_new_link_when_only_the_link_changes_meanwhile(
+    classification_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = classification_database
+    event_id = await seed_job(session_factory, 9010, notify_new=False, locales=(Locale.RU,))
+    new_link = "https://terricon.example/new"
+
+    class LinkChangingAI(FakeAI):
+        async def translate_missing_locale(self, value: TranslationInput) -> TranslationResult:
+            async with session_factory() as session, session.begin():
+                source = await session.get_one(EventLocalization, (event_id, Locale.RU))
+                source.details_url = new_link
+                source.content_hash = "d" * 64
+            return await super().translate_missing_locale(value)
+
+    await worker(session_factory, LinkChangingAI(), MutableClock()).run_batch(limit=1)
+
+    async with session_factory() as session:
+        translated = await session.get(EventLocalization, (event_id, Locale.KZ))
+    assert translated is not None
+    assert translated.translation_source is TranslationSource.MACHINE
+    assert translated.details_url == new_link
+
+
+@pytest.mark.asyncio
 async def test_claim_lease_prevents_duplicate_paid_calls(
     classification_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
 ) -> None:

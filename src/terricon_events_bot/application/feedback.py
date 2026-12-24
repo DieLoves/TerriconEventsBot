@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from typing import Protocol, cast
+from datetime import datetime, timedelta
+from typing import cast
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from terricon_events_bot.application.clock import Clock, SystemClock, as_utc
 from terricon_events_bot.domain.enums import (
     FeedbackAuthor,
     FeedbackKind,
@@ -26,15 +27,6 @@ _FEEDBACK_SCOPE = "feedback"
 _ADMIN_REPLY_SCOPE = "admin_reply"
 _TEXT_LIMIT = 4000
 _FILE_ID_LIMIT = 255
-
-
-class Clock(Protocol):
-    def now(self) -> datetime: ...
-
-
-class SystemClock:
-    def now(self) -> datetime:
-        return datetime.now(UTC)
 
 
 class FeedbackError(ValueError):
@@ -515,10 +507,7 @@ class FeedbackService:
         return cast(FsmState | None, await session.scalar(statement))
 
     def _now(self) -> datetime:
-        now = self._clock.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("Feedback clock must return a timezone-aware datetime")
-        return now.astimezone(UTC)
+        return as_utc(self._clock.now(), "Feedback")
 
     @staticmethod
     def _ensure_not_blocked(user: User) -> None:

@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
-from typing import Protocol
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from terricon_events_bot.application.clock import Clock, SystemClock, as_utc
 from terricon_events_bot.application.sync import MASS_MISSING_ALERT, missing_code
 from terricon_events_bot.domain.enums import (
     BroadcastStatus,
@@ -35,15 +35,6 @@ from terricon_events_bot.infrastructure.models import (
     SyncState,
     User,
 )
-
-
-class Clock(Protocol):
-    def now(self) -> datetime: ...
-
-
-class SystemClock:
-    def now(self) -> datetime:
-        return datetime.now(UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,7 +301,4 @@ class AdminService:
         return {status: count for status, count in rows}
 
     def _now(self) -> datetime:
-        now = self._clock.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("Admin clock must return a timezone-aware datetime")
-        return now.astimezone(UTC)
+        return as_utc(self._clock.now(), "Admin")

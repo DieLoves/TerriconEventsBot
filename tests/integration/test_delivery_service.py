@@ -13,8 +13,8 @@ import pytest
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from terricon_events_bot.application.delivery import (
-    Clock,
+from terricon_events_bot.application.clock import Clock
+from terricon_events_bot.application.notifications import (
     DeliveryWorker,
     DigestChunk,
     DigestEntry,
@@ -24,6 +24,7 @@ from terricon_events_bot.application.delivery import (
     QuietHours,
     TelegramSendError,
 )
+from terricon_events_bot.application.notifications.assembly import DigestAssembler
 from terricon_events_bot.application.operations import (
     AdminAlertService,
     OperationsService,
@@ -471,6 +472,29 @@ async def test_program_changes_do_not_wait_for_classification(
     await add_change(
         session_factory, event_id, 2, NotificationType.IMPORTANT_CHANGE, created_at=now
     )
+    await add_unfinished_classification(session_factory, event_id)
+
+    result = await outbox_service(session_factory, FrozenClock(now)).materialize()
+
+    assert result.changes == result.deliveries == result.outboxes == 1
+
+
+@pytest.mark.asyncio
+async def test_program_announcement_does_not_wait_for_classification(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_factory = delivery_database
+    user_id = await add_user(session_factory, 4100132, SubscriptionMode.NONE)
+    await SubscriptionService(session_factory).toggle_programs(user_id)
+    now = datetime(2030, 1, 1, 7, tzinfo=UTC)
+    event_id = await add_event(
+        session_factory,
+        5100132,
+        "Accelerator",
+        datetime(2030, 1, 5, tzinfo=UTC),
+        event_type="accelerator",
+    )
+    await add_change(session_factory, event_id, 1, NotificationType.NEW_EVENT, created_at=now)
     await add_unfinished_classification(session_factory, event_id)
 
     result = await outbox_service(session_factory, FrozenClock(now)).materialize()
@@ -2799,7 +2823,7 @@ async def test_digest_never_mixes_two_revisions_of_an_event(
     event_id = await add_event(session_factory, 5700081, "Old", datetime(2030, 1, 5, tzinfo=UTC))
     await add_change(session_factory, event_id, 1, NotificationType.NEW_EVENT)
     await outbox_service(session_factory, clock).materialize()
-    read_batch = DeliveryWorker._batch_rows
+    read_batch = DigestAssembler._batch_rows
 
     async def sync_commits_after(session: AsyncSession, outbox_id: int) -> Sequence[Any]:
         rows = await read_batch(session, outbox_id)
@@ -2812,7 +2836,7 @@ async def test_digest_never_mixes_two_revisions_of_an_event(
             await sync.execute(update(EventLocalization).values(title="New"))
         return rows
 
-    monkeypatch.setattr(DeliveryWorker, "_batch_rows", staticmethod(sync_commits_after))
+    monkeypatch.setattr(DigestAssembler, "_batch_rows", staticmethod(sync_commits_after))
 
     (message,) = await send_without_new_changes(session_factory, clock)
 

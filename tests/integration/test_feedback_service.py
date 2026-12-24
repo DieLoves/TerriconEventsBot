@@ -183,7 +183,9 @@ async def test_feedback_cleanup_and_profile_deletion_remove_private_data(
     await service.begin(user_id, FeedbackKind.ERROR)
     await SubscriptionService(session_factory).replace(user_id, SubscriptionMode.ALL)
     broadcast_service = BroadcastService(session_factory)
-    broadcast = await broadcast_service.create_draft(7_100_099, BroadcastAudience.RU)
+    broadcast = await broadcast_service.create_draft(
+        7_100_099, BroadcastAudience.RU, chat_id=7_100_099
+    )
     await broadcast_service.set_body(broadcast.broadcast_id, Locale.RU, "Service message")
     await broadcast_service.confirm(broadcast.broadcast_id)
     users = UserService(

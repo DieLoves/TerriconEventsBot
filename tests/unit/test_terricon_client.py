@@ -80,7 +80,7 @@ async def test_fetch_honors_initial_request_plus_three_retries() -> None:
     client, http_client = make_client(handler, sleep=sleep, random_uniform=lambda _a, _b: 0.0)
     try:
         with pytest.raises(TerriconRequestError) as caught:
-            await client.fetch(Locale.RU, SourceTheme.IT)
+            await client.fetch_detailed(Locale.RU, SourceTheme.IT)
     finally:
         await http_client.aclose()
 
@@ -142,7 +142,7 @@ async def test_fetch_honors_http_date_retry_after() -> None:
         clock=lambda: datetime(2030, 1, 1, tzinfo=UTC),
     )
     try:
-        await client.fetch(Locale.RU, SourceTheme.IT)
+        await client.fetch_detailed(Locale.RU, SourceTheme.IT)
     finally:
         await http_client.aclose()
 
@@ -161,7 +161,7 @@ async def test_fetch_does_not_retry_non_retryable_client_error() -> None:
     client, http_client = make_client(handler)
     try:
         with pytest.raises(TerriconRequestError) as caught:
-            await client.fetch(Locale.KZ, SourceTheme.MARKETING)
+            await client.fetch_detailed(Locale.KZ, SourceTheme.MARKETING)
     finally:
         await http_client.aclose()
 
@@ -302,7 +302,7 @@ async def test_requests_share_a_bounded_concurrency_semaphore() -> None:
     client, http_client = make_client(handler, max_concurrency=2)
     try:
         await asyncio.gather(
-            *(client.fetch(locale, theme) for locale in Locale for theme in SourceTheme)
+            *(client.fetch_detailed(locale, theme) for locale in Locale for theme in SourceTheme)
         )
     finally:
         await http_client.aclose()

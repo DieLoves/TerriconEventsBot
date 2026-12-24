@@ -14,13 +14,13 @@ from terricon_events_bot.application.classification import (
     AIPricing,
     ClassificationWorker,
 )
-from terricon_events_bot.application.delivery import (
+from terricon_events_bot.application.feedback import FeedbackService
+from terricon_events_bot.application.notifications import (
     DeliveryWorker,
     DigestRenderer,
     OutboxService,
     QuietHours,
 )
-from terricon_events_bot.application.feedback import FeedbackService
 from terricon_events_bot.application.operations import (
     AdvisoryJobCoordinator,
     LockedSyncRunner,
