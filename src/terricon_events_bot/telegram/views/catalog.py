@@ -254,9 +254,8 @@ class CatalogViews(ViewBase):
         )
 
     def _search_list(self, user: User, filters: CatalogFilter, page: CatalogPage) -> Screen:
+        # Even an empty list does not ask for text: the search mode is off here.
         locale = user.locale
-        if not page.items:
-            return self.search_empty(user, filters)
         lines = [
             self._search_title(locale, filters.query),
             f"{self._escape(self._text(locale, 'search.found'))}: {page.total}",

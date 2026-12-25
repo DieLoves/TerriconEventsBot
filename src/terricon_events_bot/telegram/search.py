@@ -57,7 +57,8 @@ class SearchTelegramController:
     async def handle_message(self, message: Message, current_user: User) -> None:
         if not await self._search.is_active(current_user.id):
             raise SkipHandler
-        if message.text is not None and message.text.startswith("/"):
+        # A command may be the caption of a photo.
+        if (message.text or message.caption or "").startswith("/"):
             await self._search.finish(current_user.id)
             raise SkipHandler
         await self._renderer.show_typing(message.chat.id)
@@ -67,12 +68,16 @@ class SearchTelegramController:
             screen = self._views.search_prompt(current_user)
         else:
             page = await self._catalog.list(filters, current_user.locale, 1)
+            # The user may have pressed a button meanwhile: the answer must not replace its screen.
             if page.items:
+                if not await self._search.finish(current_user.id):
+                    return
                 state = CatalogState(filters)
                 await self._catalog_state.save(current_user.id, state)
-                await self._search.finish(current_user.id)
                 screen = self._views.catalog_list(current_user, state, page)
             else:
+                if not await self._search.is_active(current_user.id):
+                    return
                 screen = self._views.search_empty(current_user, filters)
         await self._renderer.render(current_user.id, message.chat.id, screen, fresh=True)
 
@@ -85,6 +90,7 @@ def build_search_router(controller: SearchTelegramController) -> Router:
         NavigationCallback.filter(F.view == NavigationView.SEARCH),
         F.message.chat.type == ChatType.PRIVATE,
     )
-    router.callback_query.register(controller.leave)
+    # The mode belongs to the private chat: buttons of the admin group do not end it.
+    router.callback_query.register(controller.leave, F.message.chat.type == ChatType.PRIVATE)
     router.message.register(controller.handle_message)
     return router

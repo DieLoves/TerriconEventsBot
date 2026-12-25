@@ -62,8 +62,10 @@ class FakeSearchInput:
     async def is_active(self, user_id: int) -> bool:
         return user_id in self.active
 
-    async def finish(self, user_id: int) -> None:
+    async def finish(self, user_id: int) -> bool:
+        active = user_id in self.active
         self.active.discard(user_id)
+        return active
 
 
 def results(*titles: str) -> CatalogPage:
@@ -255,6 +257,72 @@ async def test_message_in_the_admin_chat_is_not_a_query(tmp_path: Path) -> None:
 
     assert app.passed == ["an answer"]
     app.catalog.list.assert_not_awaited()
+
+
+async def test_button_in_the_admin_chat_does_not_leave_the_mode(tmp_path: Path) -> None:
+    app = Application(tmp_path)
+    await app.input.begin(1)
+    button = AdminTicketCallback(ticket_id=7, action=AdminTicketAction.VIEW)
+
+    await feed_callback(app.dispatcher, button, chat_id=ADMIN_CHAT_ID)
+    await feed_text(app.dispatcher, "python")
+
+    # Otherwise the query would go to the author of the ticket being answered.
+    assert app.passed == [button.pack()]
+    assert "Python meetup" in app.screen.text
+
+
+@pytest.mark.parametrize("found", [("Python meetup",), ()])
+async def test_answer_does_not_replace_the_screen_after_the_user_has_left(
+    tmp_path: Path, found: tuple[str, ...]
+) -> None:
+    app = Application(tmp_path)
+    await app.input.begin(1)
+
+    async def leave_meanwhile(*_: object) -> CatalogPage:
+        await feed_callback(
+            app.dispatcher, NavigationCallback(view=NavigationView.MENU), chat_id=PRIVATE_CHAT_ID
+        )
+        return results(*found)
+
+    app.catalog.list.side_effect = leave_meanwhile
+
+    await feed_text(app.dispatcher, "python")
+
+    app.states.save.assert_not_awaited()
+    app.renderer.render.assert_not_awaited()
+
+
+async def test_command_under_a_photo_leaves_the_mode(tmp_path: Path) -> None:
+    app = Application(tmp_path)
+    await app.input.begin(1)
+    message = message_payload()
+    message.pop("text", None)
+    message["caption"] = "/start"
+    message["photo"] = [{"file_id": "1", "file_unique_id": "1", "width": 1, "height": 1}]
+
+    await feed_update(app.dispatcher, {"message": message})
+
+    assert app.passed == [None]
+    assert not app.input.active
+
+
+def test_results_that_disappeared_offer_a_new_query_instead_of_asking_for_text(
+    tmp_path: Path,
+) -> None:
+    views = TelegramViews(
+        LocalizationCatalog.load(PROJECT_ROOT / "locales"),
+        AssetResolver(tmp_path),
+        timezone=ZoneInfo("Asia/Almaty"),
+    )
+    user = User(id=1, telegram_id=100, locale=Locale.RU)
+
+    screen = views.catalog_list(user, CatalogState(CatalogFilter.search("python")), results())
+
+    # The mode is off here: a typed query would go elsewhere.
+    assert "Напишите" not in screen.text
+    labels = [button.text for row in screen.keyboard.inline_keyboard for button in row]
+    assert labels == ["🔎 Новый запрос", "🏠 В меню"]
 
 
 async def test_photo_instead_of_a_query_repeats_the_question(tmp_path: Path) -> None:
