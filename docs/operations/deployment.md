@@ -199,6 +199,18 @@ EXPECTED_SCHEMA_REVISION=0012_hybrid_source ./scripts/restore-smoke.sh "$backup_
 
 Downgrade ничего не делает — подписки по умолчанию неотличимы от выбранных вручную.
 
+## Образы этапов 2–4 удалены
+
+После выпуска 2.0.0 образы `pre-stage2`, `pre-stage3` и `pre-stage4` удалены с VPS, копии базы в `backups/` остались. Если
+откат из разделов ниже всё же понадобится, образ сначала нужно собрать из кода до этого этапа: `3486386` для
+`pre-stage2`, `e7f16fa` для `pre-stage3`, `69e979c` для `pre-stage4`. Пример для последнего:
+
+```bash
+git worktree add ../terricon-pre-stage4 69e979c
+docker build --tag terricon-events-bot-app:pre-stage4 ../terricon-pre-stage4
+git worktree remove ../terricon-pre-stage4
+```
+
 ## Выкатка этапа 2 версии 2.0
 
 Production переходит с ревизии `0013_default_subscriptions` сразу на `0018_hidden_at`, одним запуском
