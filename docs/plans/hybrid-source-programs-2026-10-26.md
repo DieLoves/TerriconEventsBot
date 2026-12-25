@@ -1,7 +1,7 @@
 # План: гибридный источник и программы (2026-10-26)
 
 Статус: завершён и выкачен 2026-10-26 (`b4102d9`).
-Спецификация: [`docs/specs/hybrid-source-programs.md`](../specs/hybrid-source-programs.md).
+Спецификация: [`docs/specs/archive/hybrid-source-programs.md`](../specs/archive/hybrid-source-programs.md).
 
 ## 1. Схема — миграция `0012_hybrid_source`
 

@@ -3,7 +3,7 @@
 Общий статус: этапы 1–9 завершены и опубликованы в `origin/main` (`e175f15`);
 этап 10 начат с первого smoke.
 Переход принят пользователем 2026-10-21: SDK OpenAI полностью заменяется SDK Groq.
-Требования: `docs/specs/groq-migration.md`; задачи: `docs/plans/groq-migration.md`.
+Требования: `docs/specs/archive/groq-migration.md`; задачи: `docs/plans/groq-migration.md`.
 Постреализационные compliance- и hardening-аудиты исходной v1 завершены
 2026-09-20; результаты зафиксированы в `docs/plans/terricon-events-bot-v1-compliance-audit.md`
 и `docs/plans/terricon-events-bot-v1-hardening-audit.md`.

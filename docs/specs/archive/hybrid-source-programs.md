@@ -1,7 +1,9 @@
 # Гибридный источник событий и программы Terricon Valley
 
+> Архив. Действующие требования — в [`docs/specs/terricon-events-bot.md`](../terricon-events-bot.md).
+
 Статус: реализовано и выкачено 2026-10-26 (`b4102d9`, вариант C).
-Дополняет [`terricon-events-bot.md`](terricon-events-bot.md), разделы 2, 3 и 5.
+Дополняет [`terricon-events-bot.md`](terricon-events-bot-v1.md), разделы 2, 3 и 5.
 Если правило здесь противоречит основной спецификации, действует этот документ.
 
 ## 1. Зачем

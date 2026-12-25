@@ -414,4 +414,4 @@ def _package_version() -> str:
     try:
         return version("terricon-events-bot")
     except PackageNotFoundError:
-        return "0.1.0-dev"
+        return "unknown"

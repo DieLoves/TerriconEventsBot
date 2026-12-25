@@ -29,11 +29,13 @@ class SearchInput:
         async with self._session_factory() as session:
             return await session.get(FsmState, (user_id, self._SCOPE)) is not None
 
-    async def finish(self, user_id: int) -> None:
+    async def finish(self, user_id: int) -> bool:
+        """Leave the mode; False when the user has left it already."""
         async with self._session_factory() as session:
             async with session.begin():
-                await session.execute(
-                    delete(FsmState).where(
-                        FsmState.user_id == user_id, FsmState.scope == self._SCOPE
-                    )
+                left = await session.scalar(
+                    delete(FsmState)
+                    .where(FsmState.user_id == user_id, FsmState.scope == self._SCOPE)
+                    .returning(FsmState.user_id)
                 )
+        return left is not None

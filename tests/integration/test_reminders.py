@@ -230,6 +230,22 @@ async def test_small_move_during_quiet_hours_leaves_one_reminder(
     assert await bot.statuses() == [DeliveryStatus.SKIPPED, DeliveryStatus.SENT]
 
 
+async def test_event_moved_back_is_reminded_of_once(delivery_database: Database) -> None:
+    bot = Bot(delivery_database, EARLY - timedelta(days=3))
+    event_id = await bot.marked_event(await bot.user(), EARLY)
+    assert await bot.run(EARLY - DAY_BEFORE) == []
+    await bot.change(Event, event_id, starts_at=EARLY + timedelta(days=5))
+    assert await bot.run(QUIET_END) == []
+    assert await bot.statuses() == [DeliveryStatus.SKIPPED]
+
+    await bot.change(Event, event_id, starts_at=EARLY)
+
+    (message,) = await bot.run(QUIET_END + timedelta(hours=1))
+    assert message.startswith("⏰ Напоминание: завтра, 08:30")
+    assert await bot.run(QUIET_END + timedelta(hours=2)) == []
+    assert await bot.statuses() == [DeliveryStatus.SENT]
+
+
 async def test_cancelled_event_and_unreachable_user_get_no_reminder(
     delivery_database: Database,
 ) -> None:

@@ -183,8 +183,8 @@ async def test_search_mode_and_search_list_keep_the_filters_of_events(sessions: 
     await search.begin(user_id)
     await search.begin(user_id)
     assert await search.is_active(user_id)
-    await search.finish(user_id)
-    await search.finish(user_id)
+    assert await search.finish(user_id)
+    assert not await search.finish(user_id)
     assert not await search.is_active(user_id)
 
     events = CatalogState(

@@ -1,7 +1,7 @@
 # План этапа 2: баги B1–B14 и E5
 
 Статус: завершён и выкачен 2026-12-24 (PR #2, `e7f16fa`).
-Требования: [`docs/specs/v2.md`](../specs/v2.md), разделы 2–6. Общий план: [`v2.md`](v2.md).
+Требования: [`docs/specs/archive/v2.md`](../specs/archive/v2.md), разделы 2–6. Общий план: [`v2.md`](v2.md).
 
 ## Global Constraints
 
