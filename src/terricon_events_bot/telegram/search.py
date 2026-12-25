@@ -60,6 +60,7 @@ class SearchTelegramController:
         if message.text is not None and message.text.startswith("/"):
             await self._search.finish(current_user.id)
             raise SkipHandler
+        await self._renderer.show_typing(message.chat.id)
         try:
             filters = CatalogFilter.search(message.text or "")
         except ValueError:
