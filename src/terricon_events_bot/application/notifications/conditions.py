@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from sqlalchemy import and_, or_, select
+from typing import Any
+
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.selectable import ScalarSelect
 
 from terricon_events_bot.application.notifications.payload import UNASSEMBLED
 from terricon_events_bot.domain.enums import DeliveryStatus, NotificationType
@@ -80,12 +84,37 @@ def event_is_unannounced() -> ColumnElement[bool]:
         other.status.in_((DeliveryStatus.SKIPPED, DeliveryStatus.FAILED, DeliveryStatus.BLOCKED)),
     )
     sent = select(other.id).where(same_event, other.status == DeliveryStatus.SENT)
-    attendance = select(EventAttendance.event_id).where(
-        EventAttendance.user_id == NotificationDelivery.user_id,
-        EventAttendance.event_id == NotificationDelivery.event_id,
-    )
     return and_(
         lost_announcement.correlate(NotificationDelivery).exists(),
         ~sent.correlate(NotificationDelivery).exists(),
-        ~attendance.correlate(NotificationDelivery).exists(),
+        ~user_is_going(),
+    )
+
+
+def user_is_going() -> ColumnElement[bool]:
+    """The recipient of the delivery has marked its event with «Пойду»."""
+    return (
+        select(EventAttendance.event_id)
+        .where(
+            EventAttendance.user_id == NotificationDelivery.user_id,
+            EventAttendance.event_id == NotificationDelivery.event_id,
+        )
+        .correlate(NotificationDelivery)
+        .exists()
+    )
+
+
+def later_changes() -> ScalarSelect[Any]:
+    """Data of the changes of the event after the one in ``DomainChange``, oldest first."""
+    later = aliased(DomainChange)
+    return (
+        select(
+            func.jsonb_agg(aggregate_order_by(later.change_data, later.event_revision, later.id))
+        )
+        .where(
+            later.event_id == DomainChange.event_id,
+            later.event_revision > DomainChange.event_revision,
+        )
+        .correlate(DomainChange)
+        .scalar_subquery()
     )

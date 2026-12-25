@@ -2994,3 +2994,82 @@ async def test_lost_announcement_does_not_hide_the_cancellation_from_an_attendee
     ((telegram_id, message),) = gateway.calls
     assert telegram_id == 4600021
     assert "Событие отменено" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_waiting_announcement_does_not_hide_a_change_from_an_attendee(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]], cancelled: bool
+) -> None:
+    _, session_factory = delivery_database
+    attendee = await add_user(session_factory, 4600031, SubscriptionMode.ALL)
+    clock = FrozenClock(NIGHT)
+    event_id = await add_event(session_factory, 5600031, "Meetup", NIGHT + timedelta(days=3))
+    # Found in the catalog and marked before the morning digest announces it.
+    await mark_attendance(session_factory, clock, (attendee, event_id))
+    if cancelled:
+        await update_event(session_factory, event_id, is_available=False, state=EventState.HIDDEN)
+    change = (
+        (NotificationType.CANCELLATION, GONE)
+        if cancelled
+        else (NotificationType.IMPORTANT_CHANGE, ADDRESS)
+    )
+    await queue_night_changes(
+        session_factory,
+        clock,
+        event_id,
+        (NotificationType.NEW_EVENT, {"new": True}),
+        change,
+        first_revision=1,
+    )
+    clock.current = MORNING
+    gateway = FakeGateway()
+
+    await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    ((_, message),) = gateway.calls
+    assert ("Событие отменено" if cancelled else ADDRESS_LINE) in message
+    assert "Новые мероприятия" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returned", [False, True])
+async def test_change_shows_the_latest_value_even_if_the_last_change_is_for_others(
+    delivery_database: tuple[AsyncEngine, async_sessionmaker[AsyncSession]], returned: bool
+) -> None:
+    _, session_factory = delivery_database
+    await add_user(session_factory, 4600041, SubscriptionMode.CATEGORIES, (CategorySlug.AI_DATA,))
+    clock = FrozenClock(NIGHT)
+    event_id = await add_event(session_factory, 5600041, "Meetup", NIGHT + timedelta(days=3))
+    service = outbox_service(session_factory, clock)
+    await add_change(
+        session_factory,
+        event_id,
+        2,
+        NotificationType.IMPORTANT_CHANGE,
+        old_categories=(CategorySlug.AI_DATA,),
+        new_categories=(CategorySlug.OTHER,),
+        change_data=ADDRESS,
+    )
+    await service.materialize()
+    await add_change(
+        session_factory,
+        event_id,
+        3,
+        NotificationType.IMPORTANT_CHANGE,
+        old_categories=(CategorySlug.OTHER,),
+        new_categories=(CategorySlug.OTHER,),
+        change_data={"address": {"old": "B", "new": "A" if returned else "C"}, **FORMAT},
+    )
+    await service.materialize()
+    clock.current = MORNING
+    gateway = FakeGateway()
+
+    await delivery_worker(session_factory, gateway, clock).run_batch()
+
+    if returned:
+        assert gateway.calls == []
+    else:
+        ((_, message),) = gateway.calls
+        assert message.endswith("📍 Адрес: A → C")
+        assert FORMAT_LINE not in message

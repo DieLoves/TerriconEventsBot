@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, literal_column, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
@@ -129,23 +129,36 @@ class ReminderService:
                         }
                 if not rows:
                     return 0
+                # Dropped before anything was sent, but due again: the event was moved back.
+                revivable = and_(
+                    NotificationOutbox.status == DeliveryStatus.SKIPPED,
+                    func.cardinality(NotificationOutbox.telegram_message_ids) == 0,
+                )
                 # Due reminders stay due after they are sent; most runs stop here.
                 known = await session.scalars(
                     select(NotificationOutbox.batch_key).where(
-                        NotificationOutbox.batch_key.in_(rows)
+                        NotificationOutbox.batch_key.in_(rows), ~revivable
                     )
                 )
                 for key in known.all():
                     rows.pop(key, None)
                 if not rows:
                     return 0
-                inserted = await session.scalars(
-                    pg_insert(NotificationOutbox)
-                    .values(list(rows.values()))
-                    .on_conflict_do_nothing()
-                    .returning(NotificationOutbox.id)
+                insert = pg_insert(NotificationOutbox).values(list(rows.values()))
+                queued = await session.scalars(
+                    insert.on_conflict_do_update(
+                        index_elements=[NotificationOutbox.batch_key],
+                        index_where=NotificationOutbox.batch_key.like(
+                            literal_column("'reminder:%'")
+                        ),
+                        set_={
+                            "status": insert.excluded.status,
+                            "available_at": insert.excluded.available_at,
+                        },
+                        where=revivable,
+                    ).returning(NotificationOutbox.id)
                 )
-                return len(inserted.all())
+                return len(queued.all())
 
     @staticmethod
     async def _due(

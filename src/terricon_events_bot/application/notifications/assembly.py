@@ -12,6 +12,8 @@ from terricon_events_bot.application.notifications.changes import visible_change
 from terricon_events_bot.application.notifications.conditions import (
     delivery_is_held,
     event_is_unannounced,
+    later_changes,
+    user_is_going,
 )
 from terricon_events_bot.application.notifications.digest import (
     DigestEntry,
@@ -109,6 +111,8 @@ class DigestAssembler:
                         Event.event_type,
                         delivery_is_held().label("is_held"),
                         event_is_unannounced().label("is_unannounced"),
+                        user_is_going().label("is_going"),
+                        later_changes().label("later_changes"),
                     )
                     .join(DomainChange, DomainChange.id == NotificationDelivery.domain_change_id)
                     .join(Event, Event.id == NotificationDelivery.event_id)
@@ -136,12 +140,11 @@ class DigestAssembler:
             types = {row.notification_type for row in event_rows}
             if event.is_unannounced:
                 types.add(NotificationType.NEW_EVENT)
+            elif event.is_going and len(types) > 1:
+                # They know the event already and need to hear what has happened to it.
+                types.discard(NotificationType.NEW_EVENT)
             # A new event is announced with its current data, whatever changed since.
-            changes = (
-                {}
-                if NotificationType.NEW_EVENT in types
-                else merge_diffs(row.change_data for row in event_rows)
-            )
+            changes = {} if NotificationType.NEW_EVENT in types else _merged_changes(event_rows)
             entry_type = digest_entry_type(
                 types,
                 changes,
@@ -178,3 +181,20 @@ class DigestAssembler:
                 ),
             )
         )
+
+
+def _merged_changes(rows: Sequence[Any]) -> dict[str, dict[str, object]]:
+    """Merge the changes of one event, bringing their fields up to date.
+
+    The latest change may have been addressed to other subscribers only. Its values are
+    used where this recipient is told about the field anyway.
+    """
+    own = [
+        row.change_data for row in rows if row.notification_type is not NotificationType.NEW_EVENT
+    ]
+    fields = {field for change in own for field in change}
+    later = (
+        {field: value for field, value in change.items() if field in fields}
+        for change in rows[-1].later_changes or ()
+    )
+    return merge_diffs([*own, *later])
