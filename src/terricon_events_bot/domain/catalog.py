@@ -14,10 +14,17 @@ from terricon_events_bot.domain.event_kinds import PROGRAM_KINDS, EventKind
 
 
 class CatalogScope(StrEnum):
-    """Main menu section: ordinary events, or accelerator/incubator/course programs."""
+    """List of the catalog: a section of the main menu with its own filters and page."""
 
     EVENTS = "e"
     PROGRAMS = "p"
+    # Upcoming events the user is going to; has no filters.
+    ATTENDING = "m"
+    # Everything that matches a query: upcoming events first, then the archive.
+    SEARCH = "s"
+
+
+SEARCH_QUERY_LIMIT = 200
 
 
 class CatalogSection(StrEnum):
@@ -68,8 +75,11 @@ class CatalogFilter:
     # Programs are filtered by kind only; events ignore the kind.
     scope: CatalogScope = CatalogScope.EVENTS
     program_kind: EventKind | None = None
+    query: str | None = None
 
     def __post_init__(self) -> None:
+        if bool(self.query) is not (self.scope is CatalogScope.SEARCH):
+            raise ValueError("A search and only a search has a query")
         if self.period not in _SECTION_PERIODS[self.section]:
             raise ValueError("Catalog period does not belong to the selected section")
         if self.event_format is EventFormat.UNKNOWN:
@@ -82,6 +92,17 @@ class CatalogFilter:
         cls, section: CatalogSection, scope: CatalogScope = CatalogScope.EVENTS
     ) -> CatalogFilter:
         return cls(section=section, period=CatalogPeriod.ALL, scope=scope)
+
+    @classmethod
+    def search(cls, query: str) -> CatalogFilter:
+        """Search for what the user typed; a query without any text is an error."""
+        normalized = " ".join(query.replace("\x00", " ").split())[:SEARCH_QUERY_LIMIT]
+        return cls(
+            section=CatalogSection.UPCOMING,
+            period=CatalogPeriod.ALL,
+            scope=CatalogScope.SEARCH,
+            query=normalized,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +134,7 @@ class CatalogState:
             "kind": (
                 self.filters.program_kind.value if self.filters.program_kind is not None else None
             ),
+            "query": self.filters.query,
             "page": self.page,
         }
 
@@ -137,6 +159,7 @@ class CatalogState:
                 language=EventLanguage(language_value) if language_value is not None else None,
                 scope=CatalogScope(data.get("scope", CatalogScope.EVENTS.value)),
                 program_kind=EventKind(kind_value) if kind_value is not None else None,
+                query=data.get("query"),
             ),
             page=page,
         )
@@ -173,6 +196,8 @@ class EventDetails:
     locale: Locale
     translation_source: TranslationSource
     event_type: str | None = None
+    # The day of the event has ended, so the card belongs to the archive.
+    is_past: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -72,6 +72,27 @@ async def test_runtime_job_routes_database_failures_to_direct_alert() -> None:
 
 
 @pytest.mark.asyncio
+async def test_due_reminders_are_queued_and_sent_in_the_same_run() -> None:
+    steps: list[str] = []
+
+    def step(name: str) -> AsyncMock:
+        return AsyncMock(side_effect=lambda: steps.append(name))
+
+    foundation = Mock()
+    foundation.outbox_service.materialize = step("digests")
+    foundation.reminder_service.enqueue_due = step("reminders")
+    foundation.delivery_worker.run_batch = step("delivery")
+    jobs = RuntimeJobs(
+        cast(Foundation, foundation), cast(Any, Mock()), cast(Any, Mock()), cast(Any, Mock())
+    )
+
+    await jobs.notifications()
+
+    assert sorted(steps[:2]) == ["digests", "reminders"]
+    assert steps[2:] == ["delivery"]
+
+
+@pytest.mark.asyncio
 async def test_failed_job_does_not_log_the_message_from_an_undecodable_answer(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

@@ -80,6 +80,7 @@ class RuntimeJobs:
 
     async def _deliver_notifications(self) -> tuple[object, object]:
         materialized = await self._foundation.outbox_service.materialize()
+        await self._foundation.reminder_service.enqueue_due()
         delivered = await self._foundation.delivery_worker.run_batch()
         return materialized, delivered
 

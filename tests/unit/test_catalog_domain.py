@@ -34,6 +34,7 @@ def test_catalog_state_round_trip_uses_only_stable_codes() -> None:
         "language": "en",
         "scope": "e",
         "kind": None,
+        "query": None,
         "page": 3,
     }
     assert CatalogState.from_data(data) == state

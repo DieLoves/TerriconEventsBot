@@ -11,6 +11,7 @@ from terricon_events_bot.application.notifications import (
     QuietHours,
     digest_entry_type,
 )
+from terricon_events_bot.application.notifications.changes import visible_changes
 from terricon_events_bot.domain.enums import Locale, NotificationType
 from terricon_events_bot.localization import LocalizationCatalog
 
@@ -60,7 +61,6 @@ def test_digest_renderer_splits_messages_and_keeps_delivery_mapping() -> None:
             notification_type=NotificationType.NEW_EVENT,
             title="A" * 60,
             starts_at=utc(2030, 1, 1, 3),
-            changed_fields=(),
         ),
         DigestEntry(
             event_id=2,
@@ -68,7 +68,6 @@ def test_digest_renderer_splits_messages_and_keeps_delivery_mapping() -> None:
             notification_type=NotificationType.NEW_EVENT,
             title="B" * 60,
             starts_at=utc(2030, 1, 2, 3),
-            changed_fields=(),
         ),
         DigestEntry(
             event_id=3,
@@ -76,7 +75,6 @@ def test_digest_renderer_splits_messages_and_keeps_delivery_mapping() -> None:
             notification_type=NotificationType.CANCELLATION,
             title="Cancelled",
             starts_at=utc(2030, 1, 3, 3),
-            changed_fields=("state",),
         ),
     )
 
@@ -106,7 +104,6 @@ def test_digest_limit_counts_telegram_utf16_units_for_emoji_titles() -> None:
         notification_type=NotificationType.NEW_EVENT,
         title="🎉" * 80,
         starts_at=utc(2030, 1, 1, 3),
-        changed_fields=(),
     )
 
     (chunk,) = renderer.render((entry,), Locale.RU)
@@ -128,7 +125,6 @@ def test_digest_entries_link_to_registration_but_not_cancellations() -> None:
             notification_type=NotificationType.NEW_EVENT,
             title="Meetup",
             starts_at=utc(2030, 1, 1, 3),
-            changed_fields=(),
             url="https://share.kz/abc",
         ),
         DigestEntry(
@@ -137,7 +133,6 @@ def test_digest_entries_link_to_registration_but_not_cancellations() -> None:
             notification_type=NotificationType.CANCELLATION,
             title="Cancelled",
             starts_at=utc(2030, 1, 2, 3),
-            changed_fields=("state",),
             url="https://share.kz/old",
         ),
     )
@@ -157,7 +152,11 @@ def digest_entry(
         notification_type=notification_type,
         title=title,
         starts_at=utc(2030, 1, 1, 3),
-        changed_fields=("address",) if notification_type is not NotificationType.NEW_EVENT else (),
+        changes=(
+            {"address": {"old": "A", "new": "B"}}
+            if notification_type is not NotificationType.NEW_EVENT
+            else {}
+        ),
     )
 
 
@@ -233,3 +232,108 @@ def test_digest_entry_type_follows_the_current_state_of_the_event(
         )
         is expected
     )
+
+
+MOVED_TO = utc(2030, 11, 12, 10)
+
+
+def change_text(
+    changes: dict[str, dict[str, object]],
+    locale: Locale = Locale.RU,
+    *,
+    starts_at: datetime = MOVED_TO,
+) -> str:
+    renderer = DigestRenderer(LocalizationCatalog.load(PROJECT_ROOT / "locales"), timezone=ALMATY)
+    entry = DigestEntry(
+        event_id=1,
+        delivery_ids=(10,),
+        notification_type=CHANGE,
+        title="Meetup",
+        starts_at=starts_at,
+        url="https://share.kz/abc",
+        changes=changes,
+    )
+    (chunk,) = renderer.render((entry,), locale)
+    return chunk.text
+
+
+def test_changed_date_shows_the_old_and_the_new_one_in_almaty_time() -> None:
+    moved = change_text(
+        {"starts_at": {"old": "2030-11-09T08:00:00+00:00", "new": "2030-11-12T10:00:00+00:00"}}
+    )
+    next_year = change_text(
+        {"starts_at": {"old": "2030-12-31T18:30:00+00:00", "new": "2030-12-31T20:00:00+00:00"}},
+        starts_at=utc(2030, 12, 31, 20),
+    )
+
+    assert "• Meetup\n📅 09.11 13:00 → 12.11 15:00\n🔗 https://share.kz/abc" in moved
+    # The years differ in Almaty although both dates belong to 2030 in UTC.
+    assert "📅 31.12.2030 23:30 → 01.01.2031 01:00" in next_year
+
+
+def test_other_changes_keep_the_date_and_show_both_values() -> None:
+    text = change_text(
+        {
+            "address": {"old": None, "new": "пр. Бухар Жырау 53"},
+            "format": {"old": "online", "new": "offline"},
+            "titles": {"old": {"ru": "Старое", "kz": "Same"}, "new": {"ru": "Новое", "kz": "Same"}},
+            "registration_url": {"old": "https://old.example/", "new": "https://new.example/"},
+        }
+    )
+
+    assert text.endswith(
+        "• Meetup\n📅 12.11.2030 15:00\n"
+        "💻 Формат: Онлайн → Офлайн\n"
+        "📍 Адрес: не указан → пр. Бухар Жырау 53\n"
+        "✏️ Название: Старое → Новое\n"
+        "📝 Ссылка на регистрацию изменилась\n"
+        "🔗 https://share.kz/abc"
+    )
+    assert "example" not in text
+
+
+def test_event_that_came_back_is_named_available_again() -> None:
+    text = change_text(
+        {
+            "is_available": {"old": False, "new": True},
+            "state": {"old": "hidden", "new": "active"},
+        }
+    )
+
+    assert "✅ Мероприятие снова доступно" in text
+
+
+def test_long_old_and_new_values_leave_room_for_the_rest_of_the_message() -> None:
+    text = change_text(
+        {
+            "address": {"old": "A" * 3000, "new": "B" * 3000},
+            "titles": {"old": {"ru": "C" * 3000}, "new": {"ru": "D" * 3000}},
+        }
+    )
+
+    assert utf16_length(text) <= 4000
+    assert "A… → B" in text and "C… → D" in text
+    assert text.endswith("https://share.kz/abc")
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "locale", "expected"),
+    [
+        ({"ru": "A", "kz": "B"}, {"ru": "A2", "kz": "B"}, Locale.RU, ("A", "A2")),
+        ({"ru": "A", "kz": "B"}, {"ru": "A2", "kz": "B"}, Locale.KZ, None),
+        # Without an official text in the language of the user the other one is compared.
+        ({"ru": "A"}, {"ru": "A2"}, Locale.KZ, ("A", "A2")),
+        ({"ru": "A"}, {"ru": "A2", "kz": "B"}, Locale.KZ, ("A", "A2")),
+        # A translation that appeared is not a new title.
+        ({"ru": "A"}, {"ru": "A", "kz": "B"}, Locale.KZ, None),
+        ({"ru": "A"}, {"kz": "B"}, Locale.RU, ("A", "B")),
+        ({"ru": "A  b"}, {"ru": "A b"}, Locale.RU, None),
+    ],
+)
+def test_title_change_is_the_one_visible_in_the_language_of_the_user(
+    old: dict[str, str], new: dict[str, str], locale: Locale, expected: tuple[str, str] | None
+) -> None:
+    changes = visible_changes({"titles": {"old": old, "new": new}}, locale)
+
+    assert changes.title == expected
+    assert bool(changes) is (expected is not None)

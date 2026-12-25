@@ -48,6 +48,11 @@ class NotificationType(StrEnum):
     CANCELLATION = "cancellation"
 
 
+class ReminderKind(StrEnum):
+    DAY = "day"
+    HOUR = "hour"
+
+
 class TicketStatus(StrEnum):
     OPEN = "open"
     AWAITING_ADMIN = "awaiting_admin"

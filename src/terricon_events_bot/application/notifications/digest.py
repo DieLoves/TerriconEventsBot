@@ -5,14 +5,20 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from terricon_events_bot.application.notifications.changes import (
+    VisibleChanges,
+    visible_changes,
+)
 from terricon_events_bot.application.notifications.gateway import EventButton
-from terricon_events_bot.domain.enums import Locale, NotificationType
+from terricon_events_bot.domain.enums import EventFormat, Locale, NotificationType, ReminderKind
 from terricon_events_bot.domain.event_kinds import KIND_ICONS, event_kind
 from terricon_events_bot.localization import LocalizationCatalog
 
 TELEGRAM_TEXT_LIMIT = 4096
 _SAFE_TEXT_LIMIT = 4000
 _TITLE_LIMIT = 500
+# An old and a new value have to fit next to the rest of the entry.
+_CHANGED_VALUE_LIMIT = 200
 # Telegram shows roughly this many characters of an inline button label.
 _BUTTON_TITLE_LIMIT = 40
 
@@ -24,11 +30,22 @@ class DigestEntry:
     notification_type: NotificationType
     title: str
     starts_at: datetime
-    changed_fields: tuple[str, ...]
     url: str | None = None
     event_type: str | None = None
-    # Merged {field: {"old": ..., "new": ...}} behind changed_fields; not displayed yet.
+    # Merged {field: {"old": ..., "new": ...}}, see merge_diffs.
     changes: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ReminderEntry:
+    event_id: int
+    kind: ReminderKind
+    title: str
+    starts_at: datetime
+    event_format: EventFormat
+    address: str | None = None
+    url: str | None = None
+    event_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +109,27 @@ class DigestRenderer:
             chunks.append(self._chunk(current_lines, current_ids, current_items, locale))
         return tuple(chunks)
 
+    def render_reminder(self, entry: ReminderEntry, locale: Locale, now: datetime) -> DigestChunk:
+        local = entry.starts_at.astimezone(self._timezone)
+        today = local.date() == now.astimezone(self._timezone).date()
+        day = self._text(locale, "reminders.today" if today else "reminders.tomorrow")
+        lines = [
+            f"⏰ {self._text(locale, f'reminders.{entry.kind.value}')}: "
+            f"{day}, {local.strftime('%H:%M')}",
+            "",
+            f"• {self._title(entry.title, entry.event_type, locale)}",
+            f"📅 {self._date(entry.starts_at)}",
+        ]
+        if entry.event_format is not EventFormat.UNKNOWN:
+            lines.append(f"💻 {self._text(locale, f'formats.{entry.event_format.value}')}")
+        if entry.address is not None:
+            lines.append(f"📍 {_shorten(' '.join(entry.address.split()), _TITLE_LIMIT)}")
+        if entry.url is not None:
+            lines.append(f"🔗 {entry.url}")
+        text = _truncate_telegram("\n".join(lines), self._text_limit)
+        label = f"📋 {self._text(locale, 'notifications.open_event')}"
+        return DigestChunk(text, (), (EventButton(entry.event_id, label),))
+
     def _chunk(
         self,
         lines: Sequence[str],
@@ -111,45 +149,72 @@ class DigestRenderer:
             return (EventButton(openable[0].event_id, label),)
         buttons = []
         for item in openable:
-            title = " ".join(item.title.split())
-            if len(title) > _BUTTON_TITLE_LIMIT:
-                title = title[: _BUTTON_TITLE_LIMIT - 1].rstrip() + "…"
+            title = _shorten(" ".join(item.title.split()), _BUTTON_TITLE_LIMIT)
             buttons.append(EventButton(item.event_id, f"📋 {title}"))
         return tuple(buttons)
 
     def _entry_text(self, entry: DigestEntry, locale: Locale) -> str:
-        title = " ".join(entry.title.split())[:_TITLE_LIMIT]
-        kind = event_kind(entry.event_type)
-        if kind is not None:
-            title = f"{KIND_ICONS[kind]} {self._text(locale, f'kinds.{kind.value}')}: {title}"
-        date = entry.starts_at.astimezone(self._timezone).strftime("%d.%m.%Y %H:%M")
-        lines = [f"• {title}", f"📅 {date}"]
+        title = self._title(entry.title, entry.event_type, locale)
         if entry.notification_type is NotificationType.CANCELLATION:
+            lines = [f"• {title}", f"📅 {self._date(entry.starts_at)}"]
             lines.append(f"❌ {self._text(locale, 'notifications.cancelled')}")
             return "\n".join(lines)
+        changes = visible_changes(entry.changes, locale)
+        date = (
+            self._changed_date(*changes.starts_at)
+            if changes.starts_at is not None
+            else self._date(entry.starts_at)
+        )
+        lines = [f"• {title}", f"📅 {date}", *self._change_lines(changes, locale)]
         if entry.url is not None:
             lines.append(f"🔗 {entry.url}")
-        if entry.changed_fields:
-            labels = [
-                self._text(locale, f"notifications.fields.{field}")
-                for field in entry.changed_fields
-                if field
-                in {
-                    "address",
-                    "format",
-                    "is_available",
-                    "registration_url",
-                    "starts_at",
-                    "state",
-                    "titles",
-                }
-            ]
-            if labels:
-                lines.append(f"{self._text(locale, 'notifications.changed')}: {', '.join(labels)}")
         return "\n".join(lines)
+
+    def _title(self, value: str, event_type: str | None, locale: Locale) -> str:
+        title = " ".join(value.split())[:_TITLE_LIMIT]
+        kind = event_kind(event_type)
+        if kind is None:
+            return title
+        return f"{KIND_ICONS[kind]} {self._text(locale, f'kinds.{kind.value}')}: {title}"
+
+    def _change_lines(self, changes: VisibleChanges, locale: Locale) -> list[str]:
+        lines: list[str] = []
+        if changes.event_format is not None:
+            old, new = (
+                self._text(locale, f"formats.{item.value}") for item in changes.event_format
+            )
+            lines.append(f"💻 {self._text(locale, 'events.format')}: {old} → {new}")
+        if changes.address is not None:
+            old, new = (
+                _shorten(item, _CHANGED_VALUE_LIMIT)
+                if item is not None
+                else self._text(locale, "notifications.no_address")
+                for item in changes.address
+            )
+            lines.append(f"📍 {self._text(locale, 'events.address')}: {old} → {new}")
+        if changes.title is not None:
+            old, new = (_shorten(item, _CHANGED_VALUE_LIMIT) for item in changes.title)
+            lines.append(f"✏️ {self._text(locale, 'notifications.event_title')}: {old} → {new}")
+        if changes.registration_url:
+            lines.append(f"📝 {self._text(locale, 'notifications.registration_changed')}")
+        if changes.available_again:
+            lines.append(f"✅ {self._text(locale, 'notifications.available_again')}")
+        return lines
+
+    def _date(self, value: datetime) -> str:
+        return value.astimezone(self._timezone).strftime("%d.%m.%Y %H:%M")
+
+    def _changed_date(self, old: datetime, new: datetime) -> str:
+        old, new = old.astimezone(self._timezone), new.astimezone(self._timezone)
+        pattern = "%d.%m %H:%M" if old.year == new.year else "%d.%m.%Y %H:%M"
+        return f"{old.strftime(pattern)} → {new.strftime(pattern)}"
 
     def _text(self, locale: Locale, key: str) -> str:
         return self._localizations.get(locale, key)
+
+
+def _shorten(value: str, limit: int) -> str:
+    return value if len(value) <= limit else f"{value[: limit - 1].rstrip()}…"
 
 
 def _telegram_length(value: str) -> int:

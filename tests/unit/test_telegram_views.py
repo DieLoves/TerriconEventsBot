@@ -28,6 +28,7 @@ from terricon_events_bot.domain.event_kinds import EventKind
 from terricon_events_bot.infrastructure.assets import AssetResolver
 from terricon_events_bot.infrastructure.models import User
 from terricon_events_bot.localization import LocalizationCatalog
+from terricon_events_bot.telegram.callbacks import AttendanceCallback
 from terricon_events_bot.telegram.views import TelegramViews, safe_http_url, split_html_chunks
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -82,11 +83,9 @@ def test_external_event_text_is_escaped_and_urls_are_restricted(tmp_path: Path) 
         registration_url="https://user:password@example.test/private",
         poster_url="javascript:alert(1)",
     )
-    state = CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
+    CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
 
-    screen = views(tmp_path).event_card(
-        user(), state, malicious, page=1, previous=None, following=None
-    )
+    screen = views(tmp_path).event_card(user(), malicious, page=1, previous=None, following=None)
 
     assert "<script>" not in screen.text
     assert "&lt;script&gt;" in screen.text
@@ -172,9 +171,7 @@ def test_kz_locale_and_image_preferences_are_applied(tmp_path: Path) -> None:
     assert telegram_views.main_menu(no_images).image is None
     assert telegram_views.catalog_list(kz_user, state, page).image == category_image
     assert (
-        telegram_views.event_card(
-            no_images, state, event(), page=1, previous=None, following=None
-        ).image
+        telegram_views.event_card(no_images, event(), page=1, previous=None, following=None).image
         is None
     )
 
@@ -226,11 +223,10 @@ def test_feedback_preview_fits_telegram_after_html_escaping(tmp_path: Path) -> N
 
 def test_upcoming_card_without_registration_links_to_announced_stream(tmp_path: Path) -> None:
     stream = "https://www.youtube.com/@TerriconValley/streams"
-    state = CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
+    CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
 
     screen = views(tmp_path).event_card(
         user(),
-        state,
         event(registration_url=None, recording_url=stream),
         page=1,
         previous=None,
@@ -299,11 +295,9 @@ def test_empty_list_offers_reset_only_when_filters_narrow_it(tmp_path: Path) -> 
 
 def test_card_and_description_navigation_never_reuse_one_label(tmp_path: Path) -> None:
     telegram_views = views(tmp_path)
-    state = CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
+    CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
 
-    card = telegram_views.event_card(
-        user(), state, event(), page=1, previous=(5, 1), following=(6, 2)
-    )
+    card = telegram_views.event_card(user(), event(), page=1, previous=(5, 1), following=(6, 2))
     description = telegram_views.description(
         user(), event(description="word " * 2000), list_page=1, content_page=1
     )
@@ -317,11 +311,10 @@ def test_card_and_description_navigation_never_reuse_one_label(tmp_path: Path) -
 
 def test_upcoming_registration_opens_the_site_form_for_the_event(tmp_path: Path) -> None:
     site = "https://terricon.kz/ru/it#aleksanova28.10"
-    state = CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
+    CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
 
     screen = views(tmp_path).event_card(
         user(),
-        state,
         event(registration_url="https://share.kz/gBZ5", details_url=site),
         page=1,
         previous=None,
@@ -341,6 +334,46 @@ def test_main_menu_offers_programs_next_to_events(tmp_path: Path) -> None:
     screen = views(tmp_path).main_menu(user(images=False))
 
     assert button_rows(screen)[0] == ["🗓 Мероприятия", "🚀 Программы"]
+    assert button_rows(screen)[1] == ["🙋 Мои события", "🔎 Поиск"]
+
+
+@pytest.mark.parametrize(
+    ("attending", "label", "going"),
+    [(None, None, None), (False, "🙋 Пойду", True), (True, "✅ Вы идёте · отменить", False)],
+)
+def test_card_button_marks_attendance_only_when_it_is_possible(
+    tmp_path: Path, attending: bool | None, label: str | None, going: bool | None
+) -> None:
+    CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
+
+    screen = views(tmp_path).event_card(
+        user(), event(), page=3, previous=None, following=None, attending=attending
+    )
+
+    buttons = [
+        (button.text, AttendanceCallback.unpack(button.callback_data))
+        for row in screen.keyboard.inline_keyboard
+        for button in row
+        if (button.callback_data or "").startswith("go:")
+    ]
+    expected = (
+        []
+        if label is None or going is None
+        else [(label, AttendanceCallback(event_id=1, going=going, list_page=3))]
+    )
+    assert buttons == expected
+
+
+def test_my_events_explain_reminders_and_an_empty_list(tmp_path: Path) -> None:
+    state = CatalogState(CatalogFilter.default(CatalogSection.UPCOMING, CatalogScope.ATTENDING))
+    empty = CatalogPage(items=(), page=1, pages=1, total=0, stale=False)
+
+    screen = views(tmp_path).catalog_list(user(), state, empty)
+
+    assert screen.text.startswith("<b>🙋 Мои события</b>")
+    assert "за сутки и за час до начала" in screen.text
+    assert "нажмите «Пойду»" in screen.text
+    assert button_rows(screen) == [["🗓 Мероприятия", "🏠 В меню"]]  # noqa: RUF001
 
 
 def test_programs_list_filters_by_kind_and_badges_items(tmp_path: Path) -> None:
@@ -378,7 +411,7 @@ def test_events_list_badges_neconf(tmp_path: Path) -> None:
 
 
 def test_program_card_shows_start_and_application_without_empty_fields(tmp_path: Path) -> None:
-    state = CatalogState(CatalogFilter.default(CatalogSection.UPCOMING, CatalogScope.PROGRAMS))
+    CatalogState(CatalogFilter.default(CatalogSection.UPCOMING, CatalogScope.PROGRAMS))
     program = event(
         event_type="accelerator",
         address=None,
@@ -388,7 +421,7 @@ def test_program_card_shows_start_and_application_without_empty_fields(tmp_path:
     )
 
     screen = views(tmp_path).event_card(
-        user(posters=False), state, program, page=1, previous=None, following=None
+        user(posters=False), program, page=1, previous=None, following=None
     )
 
     assert "🚀 <b>Вид:</b> Акселератор" in screen.text
@@ -405,7 +438,7 @@ def test_program_card_shows_start_and_application_without_empty_fields(tmp_path:
 
 
 def test_neconf_card_keeps_registration_label_and_categories(tmp_path: Path) -> None:
-    state = CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
+    CatalogState(CatalogFilter.default(CatalogSection.UPCOMING))
     neconf = event(
         event_type="neconf",
         address=None,
@@ -415,7 +448,7 @@ def test_neconf_card_keeps_registration_label_and_categories(tmp_path: Path) -> 
     )
 
     screen = views(tmp_path).event_card(
-        user(posters=False), state, neconf, page=1, previous=None, following=None
+        user(posters=False), neconf, page=1, previous=None, following=None
     )
 
     assert "<b>Дата:</b>" in screen.text and "Категории" in screen.text
@@ -431,3 +464,56 @@ def test_subscription_view_toggles_programs(tmp_path: Path) -> None:
     assert "• 🚀 Новые наборы в программы" in screen.text
     assert "Подписки не выбраны" not in screen.text
     assert ["✓ 🚀 Новые наборы в программы"] in button_rows(screen)
+
+
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        (
+            CatalogFilter.default(CatalogSection.UPCOMING),
+            "Предстоящих мероприятий пока нет. Прошедшие можно посмотреть в разделе «Архив».",
+        ),
+        (CatalogFilter.default(CatalogSection.ARCHIVE), "В архиве пока ничего нет."),  # noqa: RUF001
+        (
+            CatalogFilter(CatalogSection.UPCOMING, CatalogPeriod.DAYS_7),
+            "По выбранным фильтрам мероприятий нет.",
+        ),
+        (
+            CatalogFilter(
+                CatalogSection.UPCOMING, CatalogPeriod.ALL, category=CategorySlug.AI_DATA
+            ),
+            "По выбранным фильтрам мероприятий нет.",
+        ),
+    ],
+)
+def test_empty_catalog_blames_filters_only_when_they_are_set(
+    tmp_path: Path, filters: CatalogFilter, expected: str
+) -> None:
+    empty = CatalogPage(items=(), page=1, pages=1, total=0, stale=False)
+
+    screen = views(tmp_path).catalog_list(user(), CatalogState(filters), empty)
+
+    assert screen.text.endswith(expected)
+    if filters.section is CatalogSection.UPCOMING:
+        labels = [button.text for row in screen.keyboard.inline_keyboard for button in row]
+        assert "📦 Архив" in labels
+
+
+def test_card_of_a_past_event_offers_the_recording(tmp_path: Path) -> None:
+    recording = "https://youtu.be/abc"
+
+    screen = views(tmp_path).event_card(
+        user(),
+        event(is_past=True, recording_url=recording),
+        page=1,
+        previous=None,
+        following=None,
+    )
+
+    links = [
+        (button.text, button.url)
+        for row in screen.keyboard.inline_keyboard
+        for button in row
+        if button.url
+    ]
+    assert links == [("🎬 Запись", recording)]

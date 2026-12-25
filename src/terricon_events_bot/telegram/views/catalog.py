@@ -90,6 +90,10 @@ class CatalogViews(ViewBase):
     def catalog_list(self, user: User, state: CatalogState, page: CatalogPage) -> Screen:
         if state.filters.scope is CatalogScope.PROGRAMS:
             return self._programs_list(user, state, page)
+        if state.filters.scope is CatalogScope.ATTENDING:
+            return self._my_events_list(user, page)
+        if state.filters.scope is CatalogScope.SEARCH:
+            return self._search_list(user, state.filters, page)
         locale = user.locale
         filters = state.filters
         lines = [
@@ -100,7 +104,7 @@ class CatalogViews(ViewBase):
         if page.stale:
             lines.extend(("", f"⚠️ {self._escape(self._text(locale, 'common.stale_data'))}"))
         if not page.items:
-            lines.extend(("", self._escape(self._text(locale, "events.empty"))))
+            lines.extend(("", self._escape(self._text(locale, self._empty_key(filters)))))
         else:
             lines.extend(self._list_items(locale, page))
 
@@ -144,6 +148,13 @@ class CatalogViews(ViewBase):
         if user.menu_images_enabled and filters.category is not None:
             image = self._assets.category(locale, filters.category)
         return Screen(text="\n".join(lines), keyboard=self._keyboard(rows), image=image)
+
+    def _empty_key(self, filters: CatalogFilter) -> str:
+        if self._filters_narrowed(filters) or filters.category is not None:
+            return "events.empty"
+        if filters.section is CatalogSection.UPCOMING:
+            return "events.empty_upcoming"
+        return "events.empty_archive"
 
     def _programs_list(self, user: User, state: CatalogState, page: CatalogPage) -> Screen:
         locale = user.locale
@@ -200,6 +211,74 @@ class CatalogViews(ViewBase):
             )
         )
         return Screen(text="\n".join(lines), keyboard=self._keyboard(rows))
+
+    def _my_events_list(self, user: User, page: CatalogPage) -> Screen:
+        locale = user.locale
+        lines = [
+            f"<b>🙋 {self._escape(self._text(locale, 'attendance.title'))}</b>",
+            self._escape(self._text(locale, "attendance.hint")),
+        ]
+        if page.stale:
+            lines.extend(("", f"⚠️ {self._escape(self._text(locale, 'common.stale_data'))}"))
+        if not page.items:
+            lines.extend(("", self._escape(self._text(locale, "attendance.empty"))))
+        else:
+            lines.extend(self._list_items(locale, page))
+        rows = self._list_rows(page)
+        rows.append(
+            (
+                self._callback_button(
+                    f"🗓 {self._text(locale, 'menu.events')}",
+                    NavigationCallback(view=NavigationView.EVENTS),
+                ),
+                self._menu_button(locale),
+            )
+        )
+        return Screen(text="\n".join(lines), keyboard=self._keyboard(rows))
+
+    def search_prompt(self, user: User) -> Screen:
+        return self._search_question(user, self._text(user.locale, "search.prompt"))
+
+    def search_empty(self, user: User, filters: CatalogFilter) -> Screen:
+        return self._search_question(
+            user, self._text(user.locale, "search.empty"), query=filters.query
+        )
+
+    def _search_question(self, user: User, text: str, *, query: str | None = None) -> Screen:
+        cancel = self._callback_button(
+            self._text(user.locale, "common.cancel"), NavigationCallback(view=NavigationView.MENU)
+        )
+        return Screen(
+            text=f"{self._search_title(user.locale, query)}\n{self._escape(text)}",
+            keyboard=self._keyboard(((cancel,),)),
+        )
+
+    def _search_list(self, user: User, filters: CatalogFilter, page: CatalogPage) -> Screen:
+        locale = user.locale
+        if not page.items:
+            return self.search_empty(user, filters)
+        lines = [
+            self._search_title(locale, filters.query),
+            f"{self._escape(self._text(locale, 'search.found'))}: {page.total}",
+        ]
+        if page.stale:
+            lines.extend(("", f"⚠️ {self._escape(self._text(locale, 'common.stale_data'))}"))
+        lines.extend(self._list_items(locale, page))
+        rows = self._list_rows(page)
+        rows.append(
+            (
+                self._callback_button(
+                    f"🔎 {self._text(locale, 'search.again')}",
+                    NavigationCallback(view=NavigationView.SEARCH),
+                ),
+                self._menu_button(locale),
+            )
+        )
+        return Screen(text="\n".join(lines), keyboard=self._keyboard(rows))
+
+    def _search_title(self, locale: Locale, query: str | None) -> str:
+        title = f"<b>🔎 {self._escape(self._text(locale, 'search.title'))}</b>"
+        return f"{title} · «{self._escape(query)}»" if query is not None else title
 
     def _list_items(self, locale: Locale, page: CatalogPage) -> list[str]:
         items: list[str] = []

@@ -524,7 +524,9 @@ async def test_skipped_status_migration_downgrades_and_upgrades_again(
             await connection.execute(text("DELETE FROM events WHERE source_id = 2000011"))
         await engine.dispose()
 
-    assert down == (statuses, before[1], before[2])
+    # Added by a later migration.
+    indexes = [item for item in before[1] if item[0] != "uq_notification_outbox_reminder_key"]
+    assert down == (statuses, indexes, before[2])
     # The previous version must neither send skipped notifications nor report them as failed.
     assert stored == [(status, status) for status in (*statuses, "sent")]
     assert await schema() == before
@@ -628,4 +630,41 @@ async def test_hidden_at_migration_backfills_already_hidden_events(
             await connection.execute(
                 text("DELETE FROM events WHERE source_id BETWEEN 2000021 AND 2000023")
             )
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_downgrade_of_stage_four_removes_reminders_but_not_digests(
+    migrated_database_url: str,
+    alembic_runner: Callable[..., None],
+) -> None:
+    keys = ("reminder:1:2:2030-01-10T10:00:00+00:00:day", "digest:1:abc")
+    engine = create_async_engine(migrated_database_url)
+    try:
+        async with engine.begin() as connection:
+            user_id = await connection.scalar(
+                text("INSERT INTO users (telegram_id) VALUES (4000031) RETURNING id")
+            )
+            for key in keys:
+                await connection.execute(
+                    text(
+                        "INSERT INTO notification_outbox (user_id, batch_id, batch_key, payload) "
+                        "VALUES (:user_id, gen_random_uuid(), :key, '{}')"
+                    ),
+                    {"user_id": user_id, "key": key},
+                )
+        await engine.dispose()
+        await asyncio.to_thread(alembic_runner, command.downgrade, "0018_hidden_at")
+        async with engine.connect() as connection:
+            kept = await connection.scalars(
+                text("SELECT batch_key FROM notification_outbox WHERE user_id = :user_id"),
+                {"user_id": user_id},
+            )
+            assert kept.all() == [keys[1]]
+            assert await connection.scalar(text("SELECT to_regclass('event_attendance')")) is None
+        await engine.dispose()
+    finally:
+        await asyncio.to_thread(alembic_runner, command.upgrade, "head")
+        async with engine.begin() as connection:
+            await connection.execute(text("DELETE FROM users WHERE telegram_id = 4000031"))
         await engine.dispose()

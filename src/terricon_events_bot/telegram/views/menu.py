@@ -20,6 +20,10 @@ _MENU_ROWS = (
         ("menu.programs", NavigationView.PROGRAMS, "🚀"),
     ),
     (
+        ("menu.my_events", NavigationView.MY_EVENTS, "🙋"),
+        ("menu.search", NavigationView.SEARCH, "🔎"),
+    ),
+    (
         ("menu.subscriptions", NavigationView.SUBSCRIPTIONS, "🔔"),
         ("menu.settings", NavigationView.SETTINGS, "⚙️"),
     ),

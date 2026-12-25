@@ -322,6 +322,7 @@ async def test_expired_button_query_does_not_interrupt_the_screen_update(refusal
         Mock(),
         renderer,
         views,
+        Mock(),
         UserContextMiddleware(cast(UserService, harness.users), LOCALIZATIONS),
     )
 

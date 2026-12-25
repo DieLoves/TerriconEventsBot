@@ -16,6 +16,7 @@ EXPECTED_TABLES = {
     "broadcast_localizations",
     "broadcasts",
     "domain_changes",
+    "event_attendance",
     "event_categories",
     "event_classifications",
     "event_localizations",
@@ -51,6 +52,7 @@ def test_critical_indexes_are_declared() -> None:
         "ix_notification_outbox_claimable",
         "ix_notification_outbox_active_user_id",
         "uq_notification_outbox_active_batch_key",
+        "uq_notification_outbox_reminder_key",
         "ix_notification_deliveries_outbox_id_status",
         "ix_notification_deliveries_unbundled_user_id_id",
         "ix_domain_changes_unmaterialized",
@@ -93,7 +95,7 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
     revisions = list(scripts.walk_revisions(base="base", head="heads"))
 
-    assert scripts.get_heads() == ["0018_hidden_at"]
+    assert scripts.get_heads() == ["0022_event_search"]
     assert [revision.revision for revision in reversed(revisions)] == [
         "0001_core",
         "0002_sync_subscriptions",
@@ -113,6 +115,10 @@ def test_alembic_history_is_linear_and_has_expected_head() -> None:
         "0016_skipped_delivery",
         "0017_broadcast_locale",
         "0018_hidden_at",
+        "0019_menu_photo",
+        "0020_event_attendance",
+        "0021_reminder_key",
+        "0022_event_search",
     ]
 
 

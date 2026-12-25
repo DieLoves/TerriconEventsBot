@@ -23,6 +23,8 @@ class NavigationView(StrEnum):
     MENU = "m"
     EVENTS = "e"
     PROGRAMS = "g"
+    MY_EVENTS = "y"
+    SEARCH = "q"
     CATEGORIES = "c"
     FILTERS = "f"
     SETTINGS = "s"
@@ -143,6 +145,14 @@ class EventCallback(CallbackData, prefix="ev"):
     action: EventAction
     list_page: int = 1
     content_page: int = 1
+
+
+class AttendanceCallback(CallbackData, prefix="go"):
+    """Carries the wanted state, so a repeated tap does not undo the first one."""
+
+    event_id: int
+    going: bool
+    list_page: int = 1
 
 
 class NotificationEventCallback(CallbackData, prefix="ne"):

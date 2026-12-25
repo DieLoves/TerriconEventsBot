@@ -73,6 +73,12 @@ class NotificationOutbox(Base):
             postgresql_where=text("status IN ('pending', 'retry_wait', 'processing')"),
         ),
         Index(
+            "uq_notification_outbox_reminder_key",
+            "batch_key",
+            unique=True,
+            postgresql_where=text("batch_key LIKE 'reminder:%'"),
+        ),
+        Index(
             "ix_notification_outbox_pending_available",
             "available_at",
             postgresql_where=text("status IN ('pending', 'retry_wait')"),

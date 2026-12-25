@@ -5,7 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, or_, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from terricon_events_bot.application.clock import Clock, SystemClock, as_utc
@@ -21,6 +21,11 @@ from terricon_events_bot.application.notifications.gateway import (
 )
 from terricon_events_bot.application.notifications.payload import payload_chunks
 from terricon_events_bot.application.notifications.quiet_hours import QuietHours
+from terricon_events_bot.application.notifications.reminders import (
+    Reminder,
+    compose_reminder,
+    ignores_quiet_hours,
+)
 from terricon_events_bot.application.recipients import disable_recipient
 from terricon_events_bot.domain.enums import DeliveryStatus
 from terricon_events_bot.infrastructure.models import (
@@ -58,6 +63,7 @@ class DeliveryWorker:
             raise ValueError("Delivery lease must be positive")
         self._session_factory = session_factory
         self._gateway = gateway
+        self._renderer = renderer
         self._assembler = DigestAssembler(session_factory, renderer, quiet_hours)
         self._quiet_hours = quiet_hours
         self._clock = clock or SystemClock()
@@ -104,8 +110,8 @@ class DeliveryWorker:
     async def _claim(self, limit: int) -> tuple[int, ...]:
         now = self._now()
         # Retries and stale leases wait for the end of quiet hours too.
-        if self._quiet_hours.delivery_time(now) > now:
-            return ()
+        quiet = self._quiet_hours.delivery_time(now) > now
+        allowed = ignores_quiet_hours() if quiet else true()
         stale_before = now - self._lease
         async with self._session_factory() as session:
             async with session.begin():
@@ -114,6 +120,7 @@ class DeliveryWorker:
                         await session.scalars(
                             select(NotificationOutbox)
                             .where(
+                                allowed,
                                 or_(
                                     and_(
                                         NotificationOutbox.status.in_(
@@ -131,7 +138,7 @@ class DeliveryWorker:
                                             NotificationOutbox.locked_at <= stale_before,
                                         ),
                                     ),
-                                )
+                                ),
                             )
                             .order_by(NotificationOutbox.available_at, NotificationOutbox.id)
                             .limit(limit)
@@ -170,10 +177,25 @@ class DeliveryWorker:
             telegram_id = user.telegram_id
             sent_count = len(outbox.telegram_message_ids)
             try:
-                chunks = payload_chunks(outbox.payload)
+                reminder = Reminder.from_payload(outbox.payload)
+                chunks = payload_chunks(outbox.payload) if reminder is None else ()
             except ValueError:
                 await self._fail(outbox_id, "invalid_payload")
                 return "failed"
+            if reminder is not None and not sent_count:
+                # Unlike a digest, a reminder is checked and written anew for every attempt.
+                message = await compose_reminder(
+                    session,
+                    self._renderer,
+                    reminder,
+                    user_id=user.id,
+                    locale=user.locale,
+                    now=self._now(),
+                )
+                if message is None:
+                    await self._skip(outbox_id)
+                    return "skipped"
+                chunks = (message,)
         for chunk in chunks[sent_count:]:
             try:
                 message_id = await self._gateway.send_message(
@@ -189,6 +211,14 @@ class DeliveryWorker:
                 return "failed"
             await self._ack_chunk(outbox_id, message_id, chunk.delivery_ids)
         return "sent" if await self._complete(outbox_id) else "failed"
+
+    async def _skip(self, outbox_id: int) -> None:
+        async with self._session_factory() as session:
+            async with session.begin():
+                outbox = await session.get(NotificationOutbox, outbox_id, with_for_update=True)
+                if outbox is not None and outbox.status is DeliveryStatus.PROCESSING:
+                    outbox.status = DeliveryStatus.SKIPPED
+                    outbox.locked_at = None
 
     async def _ack_chunk(
         self, outbox_id: int, message_id: int, delivery_ids: tuple[int, ...]

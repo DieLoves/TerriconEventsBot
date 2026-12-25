@@ -34,7 +34,7 @@ BACKUP_DIR=/var/backups/terricon-events-bot ./scripts/backup.sh
 ## Проверка восстановления
 
 Проверка поднимает изолированный временный PostgreSQL 17 на `tmpfs`, восстанавливает архив,
-проверяет точный Alembic revision `0018_hidden_at` и наличие не менее 26 публичных
+проверяет точный Alembic revision `0022_event_search` и наличие не менее 27 публичных
 таблиц, затем всегда удаляет контейнер. Production database и её volume не изменяются.
 
 Последний архив из `BACKUP_DIR`:
@@ -329,6 +329,34 @@ Production переходит с ревизии `0013_default_subscriptions` с�
 
 Всё, что записано после копии, теряется: новые пользователи, подписки, обращения и отметки об отправке.
 Поэтому сообщения, отправленные после копии, могут прийти ещё раз.
+
+## Выкатка этапа 4 версии 2.0
+
+Production переходит с `0018_hidden_at` на `0022_event_search` обычным порядком из раздела «Ручной rollout»,
+с остановкой приложения. Отличия:
+
+- текущий образ пометить как `terricon-events-bot-app:pre-stage4`, копию сделать в `backups/pre-stage4`;
+- копия проверяется по прежней ревизии: `EXPECTED_SCHEMA_REVISION=0018_hidden_at` и `MIN_PUBLIC_TABLES=26`;
+- в Telegram проверить ещё «Пойду», «Мои события» и «Поиск».
+
+Миграции `0019`–`0022` добавляют таблицу `event_attendance`, столбец `users.current_menu_is_photo` и два индекса.
+Существующие строки не меняются.
+
+### Откат этапа 4
+
+Восстанавливать копию не нужно: миграции откатываются командой. Теряются только отметки «Пойду» и
+напоминания. Откат схемы выполняет новый образ, поэтому он идёт до возвращения старого:
+
+```bash
+docker compose stop app
+BACKUP_DIR="$PWD/backups/failed-stage4" ./scripts/backup.sh
+docker compose run --rm migrate alembic downgrade 0018_hidden_at
+docker tag terricon-events-bot-app:pre-stage4 terricon-events-bot-app:latest
+docker compose up -d --no-build --no-deps --wait app
+docker compose exec -T app terricon-healthcheck
+```
+
+Как и при откате этапа 2, до следующей выкатки не запускать `docker compose up` без `--no-deps`.
 
 ## Массовое пропадание событий
 

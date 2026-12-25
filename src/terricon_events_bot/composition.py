@@ -8,6 +8,7 @@ from groq import AsyncGroq
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from terricon_events_bot.application.admin import AdminService
+from terricon_events_bot.application.attendance import AttendanceService
 from terricon_events_bot.application.broadcasts import BroadcastService, BroadcastWorker
 from terricon_events_bot.application.catalog import CatalogQuery, CatalogStateStore
 from terricon_events_bot.application.classification import (
@@ -20,12 +21,14 @@ from terricon_events_bot.application.notifications import (
     DigestRenderer,
     OutboxService,
     QuietHours,
+    ReminderService,
 )
 from terricon_events_bot.application.operations import (
     AdvisoryJobCoordinator,
     LockedSyncRunner,
     SyncRunner,
 )
+from terricon_events_bot.application.search import SearchInput
 from terricon_events_bot.application.subscriptions import SubscriptionService
 from terricon_events_bot.application.sync import SyncService
 from terricon_events_bot.application.users import UserService
@@ -48,6 +51,7 @@ from terricon_events_bot.telegram.feedback import (
 from terricon_events_bot.telegram.middleware import UserContextMiddleware
 from terricon_events_bot.telegram.rendering import ScreenRenderer
 from terricon_events_bot.telegram.router import build_user_router
+from terricon_events_bot.telegram.search import SearchTelegramController, build_search_router
 from terricon_events_bot.telegram.views import TelegramViews
 
 
@@ -66,6 +70,7 @@ class Foundation:
     groq_adapter: GroqEventAdapter
     classification_worker: ClassificationWorker
     outbox_service: OutboxService
+    reminder_service: ReminderService
     delivery_worker: DeliveryWorker
     feedback_service: FeedbackService
     admin_service: AdminService
@@ -154,6 +159,7 @@ def build_foundation(settings: Settings, project_root: Path) -> Foundation:
         session_factory,
         quiet_hours,
     )
+    reminder_service = ReminderService(session_factory, quiet_hours)
     delivery_worker = DeliveryWorker(
         session_factory,
         AiogramTelegramGateway(bot),
@@ -206,6 +212,7 @@ def build_foundation(settings: Settings, project_root: Path) -> Foundation:
         catalog_state,
         screen_renderer,
         telegram_views,
+        AttendanceService(session_factory),
         feedback=feedback_controller,
     )
     admin_router = build_admin_router(
@@ -219,11 +226,22 @@ def build_foundation(settings: Settings, project_root: Path) -> Foundation:
             admin_chat_id=settings.resolved_admin_chat_id,
         ),
     )
+    search_router = build_search_router(
+        SearchTelegramController(
+            SearchInput(session_factory),
+            catalog_query,
+            catalog_state,
+            screen_renderer,
+            telegram_views,
+            feedback_controller,
+        )
+    )
     # Registered once on the parent: sibling routers would otherwise each resolve
     # (and upsert) the user for every update that falls through the admin router.
     telegram_router = Router(name="application")
     telegram_router.message.outer_middleware(middleware)
     telegram_router.callback_query.outer_middleware(middleware)
+    telegram_router.include_router(search_router)
     telegram_router.include_router(admin_router)
     telegram_router.include_router(user_router)
     return Foundation(
@@ -240,6 +258,7 @@ def build_foundation(settings: Settings, project_root: Path) -> Foundation:
         groq_adapter=groq_adapter,
         classification_worker=classification_worker,
         outbox_service=outbox_service,
+        reminder_service=reminder_service,
         delivery_worker=delivery_worker,
         feedback_service=feedback_service,
         admin_service=admin_service,

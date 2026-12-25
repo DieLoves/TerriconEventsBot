@@ -14,6 +14,7 @@ from terricon_events_bot.application.notifications.gateway import (
 )
 from terricon_events_bot.application.notifications.outbox import MaterializeResult, OutboxService
 from terricon_events_bot.application.notifications.quiet_hours import QuietHours
+from terricon_events_bot.application.notifications.reminders import ReminderService
 from terricon_events_bot.application.notifications.worker import DeliveryBatchResult, DeliveryWorker
 
 __all__ = [
@@ -28,6 +29,7 @@ __all__ = [
     "MaterializeResult",
     "OutboxService",
     "QuietHours",
+    "ReminderService",
     "TelegramGateway",
     "TelegramSendError",
     "digest_entry_type",
