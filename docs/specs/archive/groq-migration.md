@@ -1,5 +1,7 @@
 # Переход Terricon Events Bot на Groq
 
+> Архив. Действующие требования — в [`docs/specs/terricon-events-bot.md`](../terricon-events-bot.md).
+
 Принято пользователем 2026-10-21: полностью заменить зависимость `openai` официальным
 SDK `groq`. Дополнение к `terricon-events-bot.md`; этапы 1–8 остаются историей реализации.
 

@@ -1,7 +1,7 @@
 # План этапа 3: архитектура
 
 Статус: завершён и выкачен 2026-12-24 (PR #3, `69e979c`). Откат: образ `terricon-events-bot-app:pre-stage3`, база прежняя.
-Требования: [`docs/specs/v2.md`](../specs/v2.md), раздел 8. Общий план: [`v2.md`](v2.md).
+Требования: [`docs/specs/archive/v2.md`](../specs/archive/v2.md), раздел 8. Общий план: [`v2.md`](v2.md).
 
 ## Global Constraints
 
