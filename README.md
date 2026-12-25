@@ -1,114 +1,109 @@
 # Terricon Events Bot
 
-Неофициальный Telegram-бот для каталога мероприятий Terricon Valley и уведомлений о
-новых событиях. Требования зафиксированы в
-[`docs/specs/terricon-events-bot.md`](docs/specs/terricon-events-bot.md), порядок реализации —
-в [`docs/plans/terricon-events-bot-v1.md`](docs/plans/terricon-events-bot-v1.md).
+[![CI](https://github.com/DieLoves/TerriconEventsBot/actions/workflows/ci.yml/badge.svg)](https://github.com/DieLoves/TerriconEventsBot/actions/workflows/ci.yml)
 
-## Локальная разработка
+Telegram-бот с афишей мероприятий Terricon Valley: каталог, поиск, подписки, уведомления об изменениях и напоминания.
+Интерфейс на русском и казахском.
 
-Требуется `uv`; Python 3.13 и зависимости устанавливаются автоматически.
+Независимый неофициальный проект, с командой Terricon Valley не связан. Бот работает на VPS с доступом по списку.
 
-```bash
-cp .env.example .env
-uv sync --dev
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy
-uv run pytest
+## Что умеет
+
+- **Каталог и архив** с фильтрами по категории, дате, формату и языку; отдельный раздел программ — акселераторы,
+  инкубаторы, курсы.
+- **Поиск** по названию, описанию и спикеру с учётом русских словоформ.
+- **Подписки** на категории или на всё. Новые события приходят дайджестом, ночные — утром одним сообщением.
+- **«Было → стало»**: если событие перенесли, в уведомлении видно `📅 09.11 13:00 → 12.11 15:00`.
+- **«Пойду»**: свой список событий, напоминания за сутки и за час, сообщения о переносе и отмене.
+- **Обратная связь** с ответами через бота, рассылки и диагностика для администратора.
+
+## Как устроен
+
+```mermaid
+flowchart LR
+    site[API Terricon Valley] -->|раз в 2 часа| sync[Синхронизация]
+    sync -->|события и изменения| db[(PostgreSQL)]
+    db <-->|категории, перевод| ai[Классификация]
+    ai <--> groq[Groq API]
+    db -->|изменения, отметки| outbox[Дайджесты и напоминания]
+    outbox -->|очередь с повторами| tg[Telegram]
+    tg <-->|кнопки и сообщения| ui[Экраны бота]
+    ui <--> db
 ```
 
-Секреты хранятся только в `.env`, который исключён из Git.
+Всё, кроме базы, работает в одном процессе. Очереди и состояния лежат в PostgreSQL, поэтому после перезапуска бот
+продолжает с того же места.
 
-### Groq
+| Каталог в `src/terricon_events_bot/` | Что внутри |
+|---|---|
+| `domain/` | правила без ввода-вывода: фильтры, виды событий, сравнение изменений |
+| `application/` | сценарии: синхронизация, классификация, уведомления, поиск, обратная связь |
+| `infrastructure/` | модели базы, клиент API, Groq и учёт квот |
+| `telegram/` | экраны, кнопки, обработка ошибок |
 
-С этапа 9 используется только официальный SDK `groq`, модель по умолчанию —
-`openai/gpt-oss-120b`. Префикс модели не означает обращение к OpenAI API.
-Для существующей установки перенесите AI-настройки на `GROQ_*` по `.env.example`:
-старый `OPENAI_API_KEY` не используется, требуется ключ Groq.
+## Решения, которые стоит посмотреть
 
-На Free цены `GROQ_INPUT_PRICE_PER_MILLION_USD` и
-`GROQ_OUTPUT_PRICE_PER_MILLION_USD` равны нулю; токены учитываются. Мягкий бюджет
-`GROQ_MONTHLY_BUDGET_USD` не ограничивает RPM/TPM/RPD/TPD. После перехода на платный
-тариф нужно самостоятельно настроить актуальные цены. Исторические расходы сохраняются
-в общем AI ledger; SQL-имя `openai_usage` оставлено для совместимости данных.
+- **Уведомление не теряется и не повторяется при перезапуске.** Сообщения ставятся в очередь в PostgreSQL (outbox) и
+  отправляются по частям с подтверждением каждой. Дайджест собирается в момент отправки, поэтому не рассказывает об уже
+  отменённом. Код: [`application/notifications/`](src/terricon_events_bot/application/notifications/).
+- **Сбой сайта не превращается в рассылку об отменах.** Неполный ответ не засчитывается, событие скрывается после двух
+  пропусков подряд, а массовое пропадание ждёт подтверждения администратора.
+  Код: [`application/sync/missing.py`](src/terricon_events_bot/application/sync/missing.py).
+- **Напоминание не планируется заранее.** Оно создаётся, когда подошёл срок, и перепроверяется перед отправкой. Поэтому при
+  переносе события или снятой отметке нечего отменять. Код:
+  [`reminders.py`](src/terricon_events_bot/application/notifications/reminders.py).
+- **Языковая модель может быть недоступна.** Квоты бесплатного тарифа резервируются в базе до вызова, ответ проверяется по
+  строгой схеме, а без ответа событие через сутки получает категорию «Другое».
+  Код: [`ai_quota.py`](src/terricon_events_bot/infrastructure/ai_quota.py).
+- **Проверка здоровья не запускает Python.** Бот обновляет файл после успешной записи в базу, контейнер смотрит на его
+  возраст. До этого проверка загружала приложение целиком, и контейнер постоянно тратил около 15% ядра; теперь около 2,5%.
 
-Классификация и перевод используют строгий JSON Schema. Ошибки повторяются через
-очередь; `Retry-After` сохраняется в БД, перевод восстанавливается после рестарта
-без повторной классификации. С этапа 10 перед каждым AI-вызовом PostgreSQL атомарно
-резервирует общие `GROQ_RPM/RPD/TPM/TPD` для обеих операций. Состояние и 429 cooldown
-переживают рестарт; defaults 24/800/6400/160000 оставляют запас относительно Free.
-Все процессы организации с общей БД должны сохранять один `GROQ_QUOTA_SCOPE`.
+Что бот должен делать — в [спецификации](docs/specs/terricon-events-bot.md). Как шла работа над версией 2.0: аудит,
+ошибки, решения по этапам — в [плане](docs/plans/v2.md).
 
-Для обновления нужна `alembic upgrade head` до `0011_groq_shared_quota`; прежние
-usage ledger/данные сохраняются. Изменения runtime/`.env` и production запуск
-выполняются отдельно. Методика, реальные результаты и ограничения:
-[приёмка этапа 10](docs/operations/groq-stage10-2026-10-21.md).
+## Технологии
 
-Read-only проверка всех шести тематических endpoint Terricon API:
+Python 3.13, aiogram 3, PostgreSQL 17, SQLAlchemy 2 (async), Alembic, APScheduler, httpx, Groq SDK, Docker Compose.
+Качество: Ruff, mypy в строгом режиме, больше 600 тестов, часть из них — на настоящей PostgreSQL. Всё это и сборка образа
+проверяются в GitHub Actions.
 
-```bash
-uv run terricon-api-smoke
-```
+## Запуск
 
-Команда использует только `BASE_URL`, не подключается к PostgreSQL и не изменяет данные.
-
-## Первый пробный запуск
-
-Для запуска нужны Docker с Compose и заполненный `.env`. Безопасный начальный режим —
-`ACCESS_MODE=allowlist`; добавьте свой Telegram ID одновременно в `ADMIN_TELEGRAM_IDS` и
-`ALLOWED_TELEGRAM_IDS`. `ADMIN_CHAT_ID` можно оставить равным личному Telegram ID администратора.
-Обязательны действующие `TELEGRAM_BOT_TOKEN` и `GROQ_API_KEY`; preflight перечислит только
-имена отсутствующих или неверных полей и не напечатает их значения.
-
-`DATABASE_URL` из `.env` внутри Compose переопределяется адресом контейнера PostgreSQL. Пароль БД
-для пробного локального запуска можно задать переменной `POSTGRES_PASSWORD`; без неё используется
-локальное значение по умолчанию, а порт PostgreSQL наружу не публикуется.
+Нужны Docker с Compose, токен бота от [@BotFather](https://t.me/BotFather) и ключ [Groq](https://console.groq.com/keys).
 
 ```bash
+cp .env.example .env   # заполнить, см. ниже
 docker compose build
 docker compose run --rm migrate
 docker compose run --rm --no-deps app terricon-preflight
 docker compose up -d app
-docker compose logs -f app
 ```
 
-После сообщения `Bot polling started` откройте бота и отправьте `/start`. Для проверки
-административной части используйте `/admin` и `/status`. Если бот предупредил о массовом
-пропадании событий и они действительно удалены с сайта, отправьте команду из предупреждения:
-`/confirm_missing <код>`; текущую команду показывает и `/status`. Начатый ответ на обращение или
-черновик рассылки отменяется командой `/cancel`.
+В `.env` обязательно указать `BASE_URL`, `TELEGRAM_BOT_TOKEN`, `GROQ_API_KEY` и свой Telegram ID в `ADMIN_TELEGRAM_IDS`,
+`ADMIN_CHAT_ID` и `ALLOWED_TELEGRAM_IDS`. Остальные значения подходят для первого запуска, `DATABASE_URL` внутри Compose
+подставляется сам. `terricon-preflight` назовёт неверные поля, не печатая их значений.
 
-При каждом старте доступ пользователей приводится в соответствие с `ACCESS_MODE`,
-`ALLOWED_TELEGRAM_IDS` и beta allowlist: удалённые из списка перестают получать
-уведомления и рассылки сразу, а не после следующего сообщения боту.
+`docker compose down` останавливает бота с сохранением данных, `docker compose down -v` удаляет базу. Копии, обновление и
+откат описаны в [руководстве по эксплуатации](docs/operations/deployment.md).
 
-Остановка без удаления данных:
+## Разработка
+
+Нужен [uv](https://docs.astral.sh/uv/), он сам поставит Python и зависимости.
 
 ```bash
-docker compose down
+uv sync
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest
 ```
 
-Не используйте `docker compose down -v`, если данные пробного запуска нужно сохранить.
-
-### Что запускается в фоне
-
-- синхронизация при старте и затем через `SYNC_INTERVAL_HOURS` (по умолчанию 2 часа);
-- classification queue, пользовательский outbox и служебные рассылки;
-- в тихие часы пользовательские уведомления и повторы не отправляются, накопленное уходит после их окончания;
-- admin-alerts, очистка старых feedback-тикетов и heartbeat.
-
-Очереди и прогресс хранятся в PostgreSQL. Повторный запуск приложения продолжает незавершённые
-доставки. Публичного HTTP-порта нет: раз в 30 секунд бот записывает heartbeat в БД и после этого
-обновляет файл `HEARTBEAT_FILE`, а healthcheck контейнера проверяет, что файл не старше 90 секунд.
-Соединение с БД, версию миграции и heartbeat вручную показывает `terricon-healthcheck`.
-
-Перед запуском без Docker можно отдельно проверить конфигурацию и схему:
+Без `TEST_DATABASE_URL` интеграционные тесты пропускаются. Чтобы запустить все, нужна **отдельная** база: тесты удаляют в
+ней все таблицы.
 
 ```bash
-uv run alembic upgrade head
-uv run terricon-preflight
+docker run --rm -d --name terricon-test-db --tmpfs /var/lib/postgresql/data \
+  -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17-alpine
+TEST_DATABASE_URL=postgresql+asyncpg://postgres:test@127.0.0.1:55432/postgres uv run pytest
+docker stop terricon-test-db
 ```
 
-Production backup, проверка восстановления, daily cron и последовательность ручного rollout
-описаны в [`docs/operations/deployment.md`](docs/operations/deployment.md).
+`uv run terricon-api-smoke` проверяет, что публичный API сайта отвечает в ожидаемом виде. Базу и Telegram он не трогает.
