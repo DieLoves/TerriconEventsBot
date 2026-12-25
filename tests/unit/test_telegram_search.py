@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
 import pytest
-from aiogram import Dispatcher, F, Router
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramServerError
+from aiogram.methods import SendChatAction
 from aiogram.types import CallbackQuery, Message
 from test_telegram_admin_commands import (
     ADMIN_CHAT_ID,
@@ -99,6 +101,7 @@ class Application:
         self.states.save = AsyncMock()
         self.renderer = Mock(spec=ScreenRenderer)
         self.renderer.render = AsyncMock(return_value=10)
+        self.renderer.show_typing = AsyncMock()
         self.feedback = Mock(spec=FeedbackTelegramController)
         self.feedback.cancel_draft = AsyncMock()
         self.passed: list[str | None] = []
@@ -161,6 +164,40 @@ async def test_query_shows_results_once_and_leaves_the_mode(tmp_path: Path) -> N
     await feed_text(app.dispatcher, "a reply to the admin")
     assert app.passed == ["a reply to the admin"]
     assert app.catalog.list.await_count == 1
+
+
+async def test_query_is_acknowledged_before_the_search_starts(tmp_path: Path) -> None:
+    app = Application(tmp_path)
+    steps = Mock()
+    steps.attach_mock(app.renderer.show_typing, "typing")
+    steps.attach_mock(app.catalog.list, "search")
+    steps.attach_mock(app.renderer.render, "render")
+
+    await feed_text(app.dispatcher, "not a query")
+    assert steps.mock_calls == []
+
+    await app.input.begin(1)
+    await feed_text(app.dispatcher, "python")
+
+    assert [name for name, *_ in steps.mock_calls] == ["typing", "search", "render"]
+    app.renderer.show_typing.assert_awaited_once_with(PRIVATE_CHAT_ID)
+
+
+@pytest.mark.parametrize("error", [None, TelegramNetworkError, TelegramServerError])
+async def test_typing_is_optional_and_never_holds_the_answer(
+    error: type[TelegramAPIError] | None,
+) -> None:
+    bot = Mock(spec=Bot)
+    method = SendChatAction(chat_id=5, action="typing")
+    bot.send_chat_action = AsyncMock(
+        side_effect=error(method=method, message="unavailable") if error else None
+    )
+
+    await ScreenRenderer(cast(Bot, bot), Mock()).show_typing(5)
+
+    call = bot.send_chat_action.await_args.kwargs
+    assert (call["chat_id"], call["action"]) == (5, "typing")
+    assert call["request_timeout"] <= 2
 
 
 async def test_empty_result_waits_for_another_query(tmp_path: Path) -> None:

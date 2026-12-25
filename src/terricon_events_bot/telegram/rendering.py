@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from weakref import WeakValueDictionary
 
 from aiogram import Bot
-from aiogram.enums import ParseMode
+from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import (
     FSInputFile,
@@ -21,6 +22,7 @@ from terricon_events_bot.infrastructure.models import User
 
 _TEXT_LIMIT = 4096
 _CAPTION_LIMIT = 1024
+_TYPING_TIMEOUT_SECONDS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +47,15 @@ class ScreenRenderer:
         self._user_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         # Telegram file IDs of uploaded local assets, so each file is uploaded once per process.
         self._uploaded_file_ids: dict[Path, str] = {}
+
+    async def show_typing(self, chat_id: int) -> None:
+        """Tell the user the message has arrived; the answer never depends on it."""
+        with suppress(TelegramAPIError):
+            await self._bot.send_chat_action(
+                chat_id=chat_id,
+                action=ChatAction.TYPING,
+                request_timeout=_TYPING_TIMEOUT_SECONDS,
+            )
 
     async def render(
         self, user_id: int, chat_id: int, screen: Screen, *, fresh: bool = False
